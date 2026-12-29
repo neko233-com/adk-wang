@@ -260,3 +260,4 @@ v3 锁保留原 AI commit；明确获取：
 供应商、TLS、网络或付费调用。此前 Windows amd64 + Wang 1.0.10 历史记录：VM、native 各53个通过。本次阻塞并行独立验证 Mac arm64 VM/WBC/native 各5个通过，未声明新 Windows 实跑。
 
 MIT 协议。
+[限定 WBC 协程传输实测](integration/coroutine-probes/README.md) 独立验证就绪驱动补位、挂起重试/取消/不重放、持有拆分二进制帧；暂未开放 ADK 协程优先接口。

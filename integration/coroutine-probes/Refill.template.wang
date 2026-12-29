@@ -1,0 +1,60 @@
+fn Open(index:int32)->int64 {
+ const address="127.0.0.1:__PORT__";
+ const socket=Net.TryTcpOpenStart(address,3000);Assert(socket>0);
+ const deadline=Net.MonotonicMs()+3000;
+ var connected=Net.TryTcpOpenFinish(socket);
+ while(connected==0&&Net.MonotonicMs()<deadline){Time.SleepMs(1);connected=Net.TryTcpOpenFinish(socket);}
+ AssertEq(connected,1);
+ const text="POST /job/"+ToString(index)+" HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nConnection: close\r\n\r\n";
+ const head=text.AsBytes();const wire=Bytes.New(head.Len()+1);
+ for i in 0..head.Len(){wire[i]=head[i];}wire[head.Len()]=65+index;
+ var used:int32=0;
+ while(used<wire.Len()&&Net.MonotonicMs()<deadline){
+  const n=Net.TryTcpSendWindow(socket,wire,used,wire.Len()-used);
+  if(n==-1){Time.SleepMs(1);}else{Assert(n>0);used+=n;}
+ }
+ AssertEq(used,wire.Len());return socket;
+}
+// Exact short synthetic full HTTP response in one bounded worker step.
+// This is not the general fragmented HTTP parser/owned frame carry yet.
+fn ReadReply(socket:int64,index:int64)->bool{
+ const head=b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n";
+ const data=Bytes.New(head.Len()+1);var used:int32=0;
+ while(used<data.Len()){
+  const n=Net.TryTcpRecvInto(socket,data,used,data.Len()-used);
+  if(n<=0){return false;}used+=n;
+ }
+ for i in 0..head.Len(){if(data[i]!=head[i]){return false;}}
+ return data[head.Len()] as int64==65+index;
+}
+async fn Observe(socket:int64,deadline:int64,token:CancellationToken,done:Channel<int64>,index:int64){
+ const future=Net.TcpAwaitReady(socket,Net.ReadyRead(),deadline,token);
+ const outcome=await future;
+ const status=match(outcome){TaskOutcome.Ready(value)=>value,TaskOutcome.Cancelled()=>-3,TaskOutcome.Failed()=>-4};
+ Assert(status>0&&status%2==1);
+ Assert(ReadReply(socket,index));
+ Assert(done.TrySend(index));
+}
+@Test
+fn ActualContinuousRefillBeforeSlowFirstCompletes(){
+ const total=10;const width=8;
+ const handles:List<Task> = List.New();const sockets:List<int64> = List.New();
+ const results:List<int64> = List.New();
+ for i in 0..total{results.Push(-1);}
+ const done:Channel<int64> = Channel.Create(width);const token=Cancel.Token();
+ for i in 0..width{
+  const socket=Open(i);sockets.Push(socket);handles.Push(Observe(socket,Net.MonotonicMs()+5000,token,done,i));
+ }
+ var next=width;
+ for completed in 0..total{
+  const index=done.Receive() as int32;
+  Assert(index>=0&&index<next);AssertEq(results.Get(index),-1);
+  Assert(handles.Get(index).Join());Assert(Result.IsOk(Net.TryClose(sockets.Get(index))));
+  results.Set(index,index);
+  if(next<total){
+   const socket=Open(next);sockets.Push(socket);handles.Push(Observe(socket,Net.MonotonicMs()+5000,token,done,next));next+=1;
+  }
+ }
+ for i in 0..total{AssertEq(results.Get(i),i);}
+ handles.Clear();done.Close();
+}

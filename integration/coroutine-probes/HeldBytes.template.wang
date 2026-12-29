@@ -1,0 +1,45 @@
+fn Open(index:int32)->int64{
+ const socket=Net.TryTcpOpenStart("127.0.0.1:__PORT__",3000);Assert(socket>0);
+ const deadline=Net.MonotonicMs()+3000;var connected=Net.TryTcpOpenFinish(socket);
+ while(connected==0&&Net.MonotonicMs()<deadline){Time.SleepMs(1);connected=Net.TryTcpOpenFinish(socket);}
+ AssertEq(connected,1);const data=Bytes.New(1);data[0]=65+index;
+ var sent=Net.TryTcpSendWindow(socket,data,0,1);
+ while(sent==-1&&Net.MonotonicMs()<deadline){Time.SleepMs(1);sent=Net.TryTcpSendWindow(socket,data,0,1);}
+ AssertEq(sent,1);return socket;
+}
+async fn ObserveOwned(socket:int64,deadline:int64,token:CancellationToken,done:Channel<int64>,index:int64){
+ const data=Bytes.New(8194);var used:int32=0;var waits:int32=0;var eof=false;
+ for attempt in 0..8{
+   const future=Net.TcpAwaitReady(socket,Net.ReadyRead(),deadline,token);
+   const result=await future;
+   waits+=1;
+   const status=match(result){TaskOutcome.Ready(value)=>value,TaskOutcome.Cancelled()=>-3,TaskOutcome.Failed()=>-4};
+   Assert(status>0);
+   const n=Net.TryTcpRecvInto(socket,data,used,data.Len()-used);
+   if(n==0){eof=true;break;}
+   if(n>0){used+=n;Assert(used<=8193);}else{AssertEq(n,-1);}
+ }
+ Assert(eof);
+ if(used!=8193){Assert(done.TrySend(index*100));return;}
+ for i in 0..used{AssertEq(data[i],(i as int64+index)%256);}
+ Assert(done.TrySend(index*100+waits));
+}
+@Test
+fn HeldOwnedBytesAcrossSplitReadinessAndRefill(){
+ const mixed="__MODE__"=="mixed";const count=10;const width=8;
+ const handles:List<Task> = List.New();const sockets:List<int64> = List.New();const results:List<int64> = List.New();
+ for i in 0..count{results.Push(-1);}
+ const done:Channel<int64> = Channel.Create(width);const token=Cancel.Token();
+ for i in 0..width{const socket=Open(i);sockets.Push(socket);handles.Push(ObserveOwned(socket,Net.MonotonicMs()+5000,token,done,i));}
+ var next=width;var waitsum:int64=0;
+ for completed in 0..count{
+   const result=done.Receive();const index=(result/100) as int32;const waits=result%100;
+   Assert(index>=0&&index<next);AssertEq(results.Get(index),-1);
+   Assert(handles.Get(index).Join());Assert(Result.IsOk(Net.TryClose(sockets.Get(index))));
+   results.Set(index,waits);waitsum+=waits;
+   if(next<count){const socket=Open(next);sockets.Push(socket);handles.Push(ObserveOwned(socket,Net.MonotonicMs()+5000,token,done,next));next+=1;}
+ }
+ for i in 0..count{if(mixed&&i==5){AssertEq(results.Get(i),0);}else{Assert(results.Get(i)>=2);}}
+ Io.Println("observed_ready_waits="+ToString(waitsum));
+ handles.Clear();done.Close();
+}

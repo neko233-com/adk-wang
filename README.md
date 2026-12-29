@@ -303,3 +303,4 @@ and a fake HTTP transport). No real provider, TLS, network I/O or paid call is
 performed. Historical Windows amd64 Wang 1.0.10 receipt before this batch: 53 VM and 53 native tests passed. New blocking-worker scope is verified separately on [the exact current compiler and Mac arm64](docs/ParallelBlocking.md); no current Windows execution claim.
 
 MIT license.
+[Scoped WBC coroutine transport probes](integration/coroutine-probes/README.md) independently verify real ready-driven refill, parked retry/cancel/no replay and held split binary frames; they do not expose an ADK coroutine-first API yet.

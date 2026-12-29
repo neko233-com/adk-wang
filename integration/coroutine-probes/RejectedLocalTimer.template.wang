@@ -1,0 +1,74 @@
+fn Open()->int64 {
+ const socket=Net.TryTcpOpenStart("127.0.0.1:__PORT__",3000);Assert(socket>0);
+ const deadline=Net.MonotonicMs()+3000;
+ var connected=Net.TryTcpOpenFinish(socket);
+ while(connected==0&&Net.MonotonicMs()<deadline){Time.SleepMs(1);connected=Net.TryTcpOpenFinish(socket);}
+ AssertEq(connected,1);
+ const wire=b"POST /retry HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nConnection: close\r\n\r\nX";
+ var used:int32=0;
+ while(used<wire.Len()&&Net.MonotonicMs()<deadline){const n=Net.TryTcpSendWindow(socket,wire,used,wire.Len()-used);if(n==-1){Time.SleepMs(1);}else{Assert(n>0);used+=n;}}
+ AssertEq(used,wire.Len());return socket;
+}
+// A deliberately exact short synthetic response oracle; not a general parser.
+// Fresh owned bytes are created and destroyed within this resumed step.
+fn Read429(socket:int64)->int32{
+ const expected=b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n";
+ const data=Bytes.New(expected.Len());var used:int32=0;
+ while(used<data.Len()){
+   const n=Net.TryTcpRecvInto(socket,data,used,data.Len()-used);
+   if(n==0&&used==0){return -1;}
+   if(n<=0){return -2;}used+=n;
+ }
+ for i in 0..expected.Len(){if(data[i]!=expected[i]){return -2;}}
+ return 429;
+}
+fn ReadFinal(socket:int64)->bool{
+ const expected=b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nY";
+ const data=Bytes.New(expected.Len());var used:int32=0;
+ while(used<data.Len()){const n=Net.TryTcpRecvInto(socket,data,used,data.Len()-used);if(n<=0){return false;}used+=n;}
+ for i in 0..expected.Len(){if(data[i]!=expected[i]){return false;}}
+ return true;
+}
+async fn WaitRetry(socket:int64,deadline:int64,token:CancellationToken,armed:Channel<int64>,ready:Channel<int64>){
+ const future=Net.TcpAwaitReady(socket,Net.ReadyRead(),deadline,token);
+ const outcome=await future;
+ const status=match(outcome){TaskOutcome.Ready(value)=>value,TaskOutcome.Cancelled()=>-3,TaskOutcome.Failed()=>-4};
+ Assert(status>0);
+ const receipt=Read429(socket);
+ if(receipt==-1){Assert(ready.TrySend(-1));return;}
+ AssertEq(receipt,429);
+ // Synthetic exactly known complete 429 with delta-seconds1 and explicit
+ // tested policy. The real ADK pure RetryTicket is a separate draft.
+ const timer=Task.AfterMs(1000);
+ Assert(armed.TrySend(Net.MonotonicMs()));
+ const delayed=await timer;
+ const ok=match(delayed){TaskOutcome.Ready()=>true,TaskOutcome.Cancelled()=>false,TaskOutcome.Failed()=>false};
+ Assert(ok);
+ if(!token.IsCancelled()){Assert(ready.TrySend(Net.MonotonicMs()));}
+}
+async fn Final(socket:int64,deadline:int64,token:CancellationToken,done:Channel<int64>){
+ const future=Net.TcpAwaitReady(socket,Net.ReadyRead(),deadline,token);
+ const outcome=await future;
+ const n=match(outcome){TaskOutcome.Ready(value)=>value,TaskOutcome.Cancelled()=>-3,TaskOutcome.Failed()=>-4};
+ Assert(n>0);Assert(ReadFinal(socket));Assert(done.TrySend(1));
+}
+@Test
+fn ActualKnown429ParkedDelayAndNoReplay(){
+ const mode="__MODE__";
+ const token=Cancel.Token();const armed:Channel<int64> = Channel.Create(1);const ready:Channel<int64> = Channel.Create(1);
+ const socket=Open();const task=WaitRetry(socket,Net.MonotonicMs()+5000,token,armed,ready);
+ if(mode=="unknown"){
+   AssertEq(ready.Receive(),-1);Assert(task.Join());AssertEq(armed.Len(),0);Assert(Result.IsOk(Net.TryClose(socket)));
+ }else{
+   const start=armed.Receive();Assert(Result.IsOk(Net.TryClose(socket)));
+   if(mode=="cancel"){
+     Time.SleepMs(50);token.Cancel();Assert(task.Cancel());Assert(!task.Join());AssertEq(ready.Len(),0);
+   }else{
+     const due=ready.Receive();Assert(due-start>=950);Assert(task.Join());
+     const retry=Open();const done:Channel<int64> = Channel.Create(1);
+     const second=Final(retry,Net.MonotonicMs()+5000,token,done);
+     AssertEq(done.Receive(),1);Assert(second.Join());Assert(Result.IsOk(Net.TryClose(retry)));done.Close();
+   }
+ }
+ armed.Close();ready.Close();
+}
