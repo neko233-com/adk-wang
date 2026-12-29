@@ -7,9 +7,9 @@ description: "Build and run bounded Wang agents: tools, sessions, schema/policy 
 
 Use the exact package API, not a guessed standard-library equivalent.
 
-- Package: `adk-wang`, manifest version `0.1.2`, entry `src/Lib.wang`.
+- Package: `adk-wang`, manifest version `0.1.3`, entry `src/Lib.wang`.
 - Dependency: `ai` (`wang-ai`, branch `main`), exact pinned commit `8f399788638d2e9a82cd90e50114d86f3473a4e4` in v3 `wang.lock`.
-- Reviewed source: `577057626c1690003cf242a327e659f0121de2f4`. The package also relies on builtin `jsonwire` and `utf8` for bounded JSON validation.
+- Reviewed source: `ab241bfba28527ad8e6024661f7d3c4d0d8e3768`. The package also relies on builtin `jsonwire` and `utf8` for bounded JSON validation.
 - Read `wang.toml`, `src/Lib.wang`, `README.md` and `docs/API.html` before implementing a consumer; exact signatures and limits live there. Relative imports are case-sensitive.
 - For a new consumer, add both dependencies: `ai = { git = "https://github.com/neko233-com/wang-ai", branch = "main" }` and `adk = { git = "https://github.com/neko233-com/adk-wang", branch = "main" }`. Import with `import adk;` and keep the resolved lock.
 - Own tests/examples in this repo import `../src/Lib.wang` as `Adk`.
@@ -45,3 +45,4 @@ Use the exact package API, not a guessed standard-library equivalent.
 - Example from repo root: `wang test tests/Resilience.test.wang --strict -j 1` and `wang test tests/Resilience.test.wang --strict --native -j 1` (likewise for the other groups).
 - Run `wang run examples/OfflineDemo.wang`; regenerate public function docs with `wang run tools/GenerateApi.wang` (every `pub fn` needs a `// @api <English> | <中文>` comment line directly above it); run `wang format .` before committing.
 - All fixtures are offline synthetic models/toolsets/HTTP transports. Never claim real provider, TLS or network acceptance beyond actual evidence.
+- Accounting v2: preserve known logical Steps, ModelAttempts (Generate invocations, not guaranteed wire calls or charges), prompt/completion/total token subtotals even when result/retained content discarded. AttemptsComplete false for dispatched missing/malformed/cancelled worker; UsageComplete false for absent/invalid usage, UsageOverflow explicit checked aggregate known subtotal without wrap/saturation and stop admission. MaxTotalTokens is a post-response threshold, not a spend cap. Actual affected6/6 each VM/WBC/native; targeted legacy retry/telemetry/sequential/serial VM5/5. No real provider, no coroutine or continuous-refill claim.
