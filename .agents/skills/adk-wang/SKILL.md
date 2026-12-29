@@ -1,15 +1,15 @@
 ---
 name: adk-wang
-description: "Build and run bounded Wang agents: tools, sessions, schema/policy guards, retries, budgets, streaming assembly, HTTP model adapter and sequential workflows over wang-ai."
+description: "Build and run bounded Wang agents: tools, sessions, schema/policy guards, retries, budgets, streaming assembly, HTTP model adapter, explicit serial workflows and bounded blocking-worker batches over wang-ai."
 ---
 
-<!-- wang-library-agent-skill:v1 -->
 # adk-wang
 
 Use the exact package API, not a guessed standard-library equivalent.
 
-- Package: `adk-wang`, manifest version `0.1.1`, entry `src/Lib.wang`.
-- Dependency: `ai` (`wang-ai`, branch `main`), pinned in `wang.lock`. The package also relies on builtin `jsonwire` and `utf8` for bounded JSON validation.
+- Package: `adk-wang`, manifest version `0.1.2`, entry `src/Lib.wang`.
+- Dependency: `ai` (`wang-ai`, branch `main`), exact pinned commit `8f399788638d2e9a82cd90e50114d86f3473a4e4` in v3 `wang.lock`.
+- Reviewed source: `577057626c1690003cf242a327e659f0121de2f4`. The package also relies on builtin `jsonwire` and `utf8` for bounded JSON validation.
 - Read `wang.toml`, `src/Lib.wang`, `README.md` and `docs/API.html` before implementing a consumer; exact signatures and limits live there. Relative imports are case-sensitive.
 - For a new consumer, add both dependencies: `ai = { git = "https://github.com/neko233-com/wang-ai", branch = "main" }` and `adk = { git = "https://github.com/neko233-com/adk-wang", branch = "main" }`. Import with `import adk;` and keep the resolved lock.
 - Own tests/examples in this repo import `../src/Lib.wang` as `Adk`.
@@ -25,7 +25,7 @@ Use the exact package API, not a guessed standard-library equivalent.
 - Streaming: `NewStreamAssembler(...)`/`DefaultStreamAssembler()`, `FeedAssembler(state, chunk, sink)`, `FinishAssembler(state)` produce a validated `ai.ChatResponse` with assembled `tool_calls`; use inside a `Model` adapter.
 - Model adapters: implement `Model.Generate(bodyJson, sink) -> ai.ChatResponse`, or use `new OpenAiClient { Transport: ..., Url: ..., ApiKey: ..., MaxResponseBytes: ... }` with a caller-supplied `HttpTransport.Post(url, headers, body) -> HttpReply`. Construction must pass an owned transport value (not a function parameter).
 - Multi-agent: `RunSequential(agents, model, tools, session, input, config)` runs 1–32 agents in order on one session, feeding each stage the previous final text.
-- Batches: `RunSerialBatch` / `RunSerialBatchGuarded` explicitly preserve shared stateful sequential execution (old serial `RunParallel` names removed). `RunParallelBlocking(tasks, launcher, config, parallel)` uses a trusted coordinator-local `BlockingParallelLauncher.Launch(token, copiedRequest, reply)` returning exactly one direct scoped Task; worker owns adapters and sends one response from `ExecuteBlockingParallelJob`. Batch cap1–1,000,000, independent active job cap1–64 (default8), per-wave cooperative deadline1–60,000ms, bounded request/outcome/retention; drain admitted wave, then StopOnError prevents later wave, no batch replay. No arbitrary interface capture, no parked coroutine claim. `RunParallel` reserved for real coroutine-first API. See docs/ParallelBlocking.md.
+- Batches: `NewParallelTask`, `DefaultParallelConfig`; `RunSerialBatch` / `RunSerialBatchGuarded` explicitly preserve shared stateful sequential execution (old serial `RunParallel` names removed). `RunParallelBlocking(tasks, launcher, config, parallel)` uses a trusted coordinator-local `BlockingParallelLauncher.Launch(token, copiedRequest, reply)` returning exactly one direct scoped Task; worker owns adapters and sends one response from `ExecuteBlockingParallelJob`. Batch cap1–1,000,000, independent active job cap1–64 (default8), per-wave cooperative deadline1–60,000ms, bounded request/outcome/retention; drain admitted wave, then StopOnError prevents later wave, no batch replay. No arbitrary interface capture, no parked coroutine claim. `RunParallel` reserved for real coroutine-first API. See docs/ParallelBlocking.md.
 - State/persistence: `SetState`/`GetState` (JSON text by literal key), `SaveSession`/`LoadSession`/`CloneSession` (versioned JSON, `"version": 1`).
 - Telemetry: `RunResult` carries `FinishReason`/`DurationMs`; `EventJson(event)` and `ResultJson(result)` render JSON (content included — caller redacts).
 
