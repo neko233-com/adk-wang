@@ -304,3 +304,5 @@ performed. Historical Windows amd64 Wang 1.0.10 receipt before this batch: 53 VM
 
 MIT license.
 [Scoped WBC coroutine transport probes](integration/coroutine-probes/README.md) independently verify real ready-driven refill, parked retry/cancel/no replay and held split binary frames; they do not expose an ADK coroutine-first API yet.
+
+[Installed coroutine one-turn composition / 已安装单轮协程组合](integration/coroutine-probes/installed-consumer/README.md): actual strict WBC 8/32 concurrent in-flight, continuous refill and canonical HTTP/AI/session parsing; not full coroutine-first ADK API, TLS or production.

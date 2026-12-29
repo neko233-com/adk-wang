@@ -47,15 +47,7 @@ avoid claiming generic HTTP parser, full model loop, TLS or platform parity.
   one truncated4096B EOF classified without publishing partial result,
   no replay. This is raw binary only, not HTTP framing validation.
 
-Actual full installed downstream ADK+AI+HTTP split response fixture remains
-pending: exact reviewed v3 pins ADK ab241bf, AI8f399788, HTTP405bed77, cold
-lock befa6df58a1dbd60879e0fcc20ccf52080006ee363e8477c9373f5042cf6e31f,
-nested test list strict runnable, but c41 WBC archive fails pre-I/O
-`E_HYBRID_ENCODE InvalidSchemaIdentities(E_VIRTUAL_SIGNATURE)`. Minimal
-HTTP-only literal200 parser fixture reproduces the same; no fallback or
-HTTP/ADK coroutine success inferred from these raw/short probes. Pending
-canonical TLS progress integration, suspension-owned model state and
-actual end-to-end async response parser/policy/result accounting.
+The historical full installed candidate on c41 and HTTP405bed77 failed pre-I/O `E_VIRTUAL_SIGNATURE`; the subsequent static-only core fix and portable HTTP root split now permit the exact [installed ADK+AI+HTTP one-turn coroutine composition](installed-consumer/README.md). Actual strict WBC four modes, including peak 8 and 32, continuous refill, split UTF-8 canonical parser/session accounting and cancel/no replay. No production ADK coroutine API yet.
 
 Run only the relevant probe using a pinned executable; optional expected SHA
 refuses another compiler. Python is maintainer test peer only, not app dependency.
