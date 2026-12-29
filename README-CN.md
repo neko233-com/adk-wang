@@ -93,8 +93,10 @@ if (assembled.Ok) { return assembled.Response; }
 | `RunGuarded` / `LoopGuarded` / `RunStreamGuarded` / `LoopStreamGuarded` | 同上，但带 `Policy` 可否决模型请求或工具调用。 |
 | `RunSequential(agents, model, tools, session, input, config)` | 在共享会话上顺序运行 1–32 个智能体，每阶段把上一阶段最终文本作为用户消息输入。 |
 | `NewParallelTask(agent, input, sessionId)` | 创建批次任务；空 `sessionId` 默认为 `agent-<index>`。 |
-| `DefaultParallelConfig()` | 并行批次限制：`MaxAgents` 默认 128（可配 1–1,000,000）、`StopOnError` false、`KeepEvents` true。 |
-| `RunParallel(tasks, model, tools, config, parallel)` / `RunParallelGuarded(..., policy)` | 运行一批有界、相互独立的智能体，各自使用全新会话，返回含每个智能体 `AgentOutcome` 的 `ParallelResult`。 |
+| `DefaultParallelConfig()` | 批次默认128（1–1,000,000）、阻塞 worker 默认8（1–64）、每波60秒，有界结果与聚合预算。 |
+| `RunSerialBatch(tasks, model, tools, config, parallel)` / `RunSerialBatchGuarded(..., policy)` | 明确顺序执行，共用有状态适配器、每任务独立会话。 |
+| `RunParallelBlocking(tasks, launcher, config, parallel)` | 实际并行的有界阻塞 worker 批次，每 worker 拥有独立适配器，按输入顺序收集结果。 |
+| `ExecuteBlockingParallelJob(request, model, tools, policy)` | 在 worker 内执行复制请求，返回有界带索引 JSON。 |
 | `NewStreamAssembler(...)` / `DefaultStreamAssembler()` | 有界 SSE 流组装器状态（单事件/总量/事件数/调用数上限）。 |
 | `FeedAssembler(state, chunk, sink)` / `FinishAssembler(state)` | 输入原始 SSE 字节（把已校验文本增量转发给 `sink`），随后收尾为 `StreamResult { Ok, Code, Response }`。 |
 | `EventJson(event)` / `ResultJson(result)` | 把单个事件或整个运行结果渲染为遥测 JSON。 |
@@ -141,7 +143,7 @@ if (assembled.Ok) { return assembled.Response; }
 - `StreamAssembler { Decoder, Tools, Content, Usage, Valid, Error }` — 输入态；
   一次性使用（终态 `Finish` 后再 `Feed`/`Finish` 失败）。`Finish` 把
   `ai.CompletedToolCall` 映射为 OpenAI `tool_calls` JSON。
-- `ParallelTask { Agent, Input, SessionId }`、`ParallelConfig { MaxAgents, StopOnError, KeepEvents }`、
+- `ParallelTask { Agent, Input, SessionId }`、`ParallelConfig { MaxAgents, MaxWorkers, WaveTimeoutMs, MaxOutcomeBytes, MaxRetainedBytes, StopOnError, KeepEvents }`、
   `AgentOutcome { Index, SessionId, Ok, Code, Text, FinishReason, Steps, PromptTokens, CompletionTokens, TotalTokens, DurationMs, Events }`、
   `ParallelResult { Ok, Code, Total, Succeeded, Failed, Skipped, Steps, PromptTokens, CompletionTokens, TotalTokens, DurationMs, Outcomes }`。
 
@@ -196,22 +198,29 @@ if (assembled.Ok) { return assembled.Response; }
   请求体）。
 - 已注册工具视为已授权，除非 `Policy` 拒绝。只有调用方允许执行模型所请求的动作时
   才可注册；鉴权、凭据与副作用策略仍由 `Toolset`/`Model`/`Policy` 实现负责。
-- `RunParallel` 校验 `MaxAgents` 1–1,000,000（`InvalidMaxAgents`）、任务数 ≤
-  `MaxAgents`（`TooManyAgents`）与运行配置；被拒批次不执行任何任务且
-  `Skipped = Total`。每个任务使用全新会话（`sessionId` 或 `agent-<index>`）并
-  受给定 `Policy` 约束。`StopOnError: false`（默认）跑完全部任务并逐条记录失败；
-  `StopOnError: true` 在首个失败处停止并把其余标为 `Skipped`。仅当 `Failed == 0`
-  时 `Ok` 为真；`Code` 为第一个失败码。`KeepEvents: false` 丢弃单任务事件以限制
-  内存，同时保留聚合步数/令牌。空批次为成功的空操作。
-- 执行语义：Wang 1.0.10 检查器禁止把类/接口值（含 `Model`/`Toolset`）捕获进
-  `Task.Launch` 或 `wang func`（`E_TASK_CAPTURE_UNSAFE`），因此 `RunParallel`
-  目前在调用线程上顺序执行批次。批次 API、上限与结果契约已完整并可按并行替换
-  执行器，但当前不提供多线程吞吐或 100 万并发线程；内存随任务列表与保留的结果
-  增长。
+- 旧 `RunParallel` / `RunParallelGuarded` 实际为串行，现改名
+  `RunSerialBatch` / `RunSerialBatchGuarded`，保留共用有状态模型、工具与策略的
+  调用顺序，不再误称并行。
+- `RunParallelBlocking` 是同步模型/工具的真实有界阻塞并行。调用方在协调线程
+  提供可信 `BlockingParallelLauncher`，其 `Launch(token, request, reply)`
+  必须只启动一个具名 scoped task 并返回 Task；worker 内创建独立 Model/Toolset/Policy，
+  调用 `ExecuteBlockingParallelJob` 创建新会话、执行复制请求，并发送恰好一个
+  带索引的响应。Launcher 不跨任务，任意实现并非安全沙箱。
+- `MaxAgents` 1–1,000,000 是任务数上限而非并发数；`MaxWorkers` 1–64
+  默认8。按波次启动、等待和回收；`StopOnError` 在发现失败后停止下一波，已启动
+  任务完成或协作取消。每波默认60秒（1–60000毫秒），自定义同步 I/O 必须自行
+  限时并遵守取消。禁止批次自动重放；原有显式模型重试策略另行生效。结果按输入
+  顺序排列，缺失/错索引/非法/超限/取消均显式失败。
+- 复制请求≤1MiB、会话 id≤128 UTF-8 字节、单结果1KiB–1MiB、保留逻辑预算
+  1KiB–64MiB（默认16MiB，每行至少计1KiB）。这不是实际堆内存测量；耗尽
+  预算停止后续任务，无法保留的已完成结果显式失败而不重跑。
+- 当前阻塞适配器会使用 OS worker 线程，不是协程或实际供应商吞吐保证。
+  `RunParallel` 保留给真正协程优先的非阻塞实现，本版本尚不可用。
+  [实测范围与复现](docs/ParallelBlocking.md)。
 - 遥测辅助函数（`EventJson`/`ResultJson`）包含消息内容；发往不受信接收端前请先
   脱敏。库本身不写任何日志。
 - 不包含：供应商特有选项、Responses API、并行工具执行、分词器/费用估算、
-  异步/并发调度器、注入 `Model`/`Toolset` 处理器的真实多线程执行。
+  协程优先异步调度器、任意共享接口的跨线程执行。
 
 ## 本地验证
 
@@ -228,12 +237,18 @@ wang test tests/Resilience.test.wang --strict -j 1
 wang test tests/Resilience.test.wang --strict --native -j 1
 wang test tests/Parallel.test.wang --strict -j 1
 wang test tests/Parallel.test.wang --strict --native -j 1
-wang run examples/OfflineDemo.wang
-wang run tools/GenerateApi.wang
+wang test tests/ActualParallel.test.wang --strict -j 1
+wang test tests/ActualParallel.test.wang --wbc --strict -j 1
+CWANG=0 wang test tests/ActualParallel.test.wang --native --strict -j 1
 ```
 
+v3 锁保留原 AI commit；明确获取：
+`wang get . --install ai --commit 8f399788638d2e9a82cd90e50114d86f3473a4e4 --reachable`。
+离线 demo 或 API 生成器使用独立副本，将包 entry 临时设为
+`examples/OfflineDemo.wang` 或 `tools/GenerateApi.wang` 后运行 `wang run .`；
+当前 v3 加载器不允许嵌套独立源入口，完成后恢复 manifest。
+
 全部测试使用离线合成夹具（脚本化模型、内存工具集与假 HTTP 传输）。不访问真实
-供应商、TLS、网络或付费调用。Windows amd64 + Wang 1.0.10 实测：VM 53 个、
-native 53 个测试全部通过，0 个 unsupported。
+供应商、TLS、网络或付费调用。此前 Windows amd64 + Wang 1.0.10 历史记录：VM、native 各53个通过。本次阻塞并行独立验证 Mac arm64 VM/WBC/native 各5个通过，未声明新 Windows 实跑。
 
 MIT 协议。

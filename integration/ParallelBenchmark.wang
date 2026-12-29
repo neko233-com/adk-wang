@@ -1,0 +1,45 @@
+import "../src/Lib.wang" as Adk;
+import ai;
+class SleepModel implements Adk.Model {
+    Signals:Channel<int64>;
+    fn Generate(bodyJson:string,sink:Adk.TextSink)->ai.ChatResponse {
+        self.Signals.Send(1);
+        Time.SleepMs(20);
+        self.Signals.Send(-1);
+        return ai.ParseChatResponse(r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}"#,65536);
+    }
+}
+class EmptyTools implements Adk.Toolset {
+ fn Schemas()->string{return "[]";}
+ fn Call(name:string,args:string)->Adk.ToolResult{return new Adk.ToolResult{Ok:false,Content:"",Error:"unexpected"};}
+}
+class LocalPolicy implements Adk.Policy {
+ fn CheckModel(bodyJson:string)->Adk.PolicyDecision{return new Adk.PolicyDecision{Allow:true,Code:""};}
+ fn CheckTool(name:string,args:string)->Adk.PolicyDecision{return new Adk.PolicyDecision{Allow:false,Code:"refused"};}
+}
+fn Worker(request:string,reply:Channel<string>,signals:Channel<int64>){
+ reply.Send(Adk.ExecuteBlockingParallelJob(request,new SleepModel{Signals:signals},new EmptyTools{},new LocalPolicy{}));
+}
+class Launcher implements Adk.BlockingParallelLauncher {
+ Signals:Channel<int64>;
+ fn Launch(token:CancellationToken,request:string,reply:Channel<string>)->Task{
+   return Task.LaunchScopedWith(token,Worker,request,reply,self.Signals);
+ }
+}
+fn Run(width:int32){
+ const count=128;
+ const signals:Channel<int64> = Channel.Create(count*2);
+ const tasks:List<Adk.ParallelTask> = List.New();
+ for i in 0..count{tasks.Push(Adk.NewParallelTask(Adk.NewAgent("worker","provider/model",""),"synthetic",""));}
+ const p=Adk.DefaultParallelConfig();p.MaxWorkers=width;p.KeepEvents=false;
+ const start=Time.NowUs();
+ const result=Adk.RunParallelBlocking(tasks,new Launcher{Signals:signals},Adk.DefaultConfig(),p);
+ const elapsed=Time.NowUs()-start;
+ Assert(result.Ok);AssertEq(result.Succeeded,count);AssertEq(signals.Len(),count*2);
+ var active:int64=0;var peak:int64=0;
+ for i in 0..count*2{active+=signals.Receive();Assert(active>=0);if(active>peak){peak=active;}}
+ AssertEq(active,0);Assert(peak<=width);
+ signals.Close();
+ Io.Println("workers="+ToString(width)+" tasks="+ToString(count)+" peak="+ToString(peak)+" elapsed_us="+ToString(elapsed));
+}
+fn main(){Run(1);Run(8);Run(32);Run(64);}

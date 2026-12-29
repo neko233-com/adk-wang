@@ -1,0 +1,129 @@
+import "../src/Lib.wang" as Adk;
+import ai;
+
+class BarrierModel implements Adk.Model {
+    Ready: Channel<int64>;
+    Release: Channel<int64>;
+    fn Generate(bodyJson:string,sink:Adk.TextSink)->ai.ChatResponse {
+      self.Ready.Send(1);
+      AssertEq(self.Release.Receive(),7);
+      return ai.ParseChatResponse(r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,65536);
+    }
+}
+class EmptyTools implements Adk.Toolset {
+    fn Schemas()->string{return "[]";}
+    fn Call(name:string,args:string)->Adk.ToolResult{return new Adk.ToolResult{Ok:false,Content:"",Error:"unexpected"};}
+}
+class LocalPolicy implements Adk.Policy {
+    fn CheckModel(bodyJson:string)->Adk.PolicyDecision{return new Adk.PolicyDecision{Allow:true,Code:""};}
+    fn CheckTool(name:string,args:string)->Adk.PolicyDecision{return new Adk.PolicyDecision{Allow:false,Code:"refused"};}
+}
+fn BarrierWorker(request:string,reply:Channel<string>,ready:Channel<int64>,release:Channel<int64>){
+    const model=new BarrierModel{Ready:ready,Release:release};
+    reply.Send(Adk.ExecuteBlockingParallelJob(request,model,new EmptyTools{},new LocalPolicy{}));
+}
+class BarrierLauncher implements Adk.BlockingParallelLauncher {
+    Ready:Channel<int64>; Release:Channel<int64>; Calls:int32;
+    fn Launch(token:CancellationToken,request:string,reply:Channel<string>)->Task{
+      self.Calls+=1;
+      return Task.LaunchScopedWith(token,BarrierWorker,request,reply,self.Ready,self.Release);
+    }
+}
+fn Controller(ready:Channel<int64>,release:Channel<int64>,waves:int64,width:int64){
+    for wave in 0..waves{
+      for i in 0..width{AssertEq(ready.Receive(),1);}
+      for i in 0..width{release.Send(7);}
+    }
+}
+fn MakeTasks(count:int32)->List<Adk.ParallelTask>{
+    const tasks:List<Adk.ParallelTask> = List.New();
+    for i in 0..count{tasks.Push(Adk.NewParallelTask(Adk.NewAgent("worker","provider/model",""),"input-"+ToString(i),""));}
+    return tasks;
+}
+@Test
+fn RealParallelOverlapsAndOrdersTwoWaves(){
+    const ready:Channel<int64> = Channel.Create(2);
+    const release:Channel<int64> = Channel.Create(2);
+    const driverToken=Cancel.WithTimeout(3000);
+    const driver=Task.LaunchScopedWith(driverToken,Controller,ready,release,2,2);
+    const launcher=new BarrierLauncher{Ready:ready,Release:release,Calls:0};
+    const parallel=Adk.DefaultParallelConfig();parallel.MaxWorkers=2;parallel.WaveTimeoutMs=2000;
+    const result=Adk.RunParallelBlocking(MakeTasks(4),launcher,Adk.DefaultConfig(),parallel);
+    Assert(driver.Join());Assert(result.Ok);AssertEq(launcher.Calls,4);
+    AssertEq(result.Succeeded,4);AssertEq(result.Failed,0);AssertEq(result.Skipped,0);
+    AssertEq(result.TotalTokens,20);AssertEq(result.Outcomes.Len(),4);
+    for i in 0..4{
+      const row=result.Outcomes.Get(i);AssertEq(row.Index,i);AssertEq(row.SessionId,"agent-"+ToString(i));AssertEq(row.Text,"done");AssertEq(row.Events.Len(),1);
+    }
+}
+fn WrongWorker(request:string,reply:Channel<string>){reply.Send(r#"{"version":1,"index":999999,"error":"OutcomeTooLarge"}"#);}
+fn MissingWorker(request:string,reply:Channel<string>){}
+fn BlockedWorker(request:string,reply:Channel<string>){Time.SleepMs(1000);}
+class FailureLauncher implements Adk.BlockingParallelLauncher {
+    Mode:int32; Calls:int32;
+    fn Launch(token:CancellationToken,request:string,reply:Channel<string>)->Task{
+      self.Calls+=1;
+      if(self.Mode==0){return Task.LaunchScopedWith(token,WrongWorker,request,reply);}
+      if(self.Mode==1){return Task.LaunchScopedWith(token,MissingWorker,request,reply);}
+      return Task.LaunchScopedWith(token,BlockedWorker,request,reply);
+    }
+}
+@Test
+fn ParallelFailureStopsAfterAdmittedWaveAndNoReplay(){
+    const launcher=new FailureLauncher{Mode:0,Calls:0};
+    const config=Adk.DefaultParallelConfig();config.MaxWorkers=2;config.StopOnError=true;
+    const result=Adk.RunParallelBlocking(MakeTasks(5),launcher,Adk.DefaultConfig(),config);
+    Assert(!result.Ok);AssertEq(result.Code,"InvalidWorkerOutcome");AssertEq(result.Failed,2);AssertEq(result.Skipped,3);AssertEq(launcher.Calls,2);
+    AssertEq(result.Outcomes.Get(0).Index,0);AssertEq(result.Outcomes.Get(1).Index,1);
+}
+@Test
+fn ParallelMissingOutcomeAndCancellation(){
+    const launcher=new FailureLauncher{Mode:1,Calls:0};
+    const config=Adk.DefaultParallelConfig();config.MaxWorkers=1;config.WaveTimeoutMs=100;
+    const result=Adk.RunParallelBlocking(MakeTasks(2),launcher,Adk.DefaultConfig(),config);
+    Assert(!result.Ok);AssertEq(result.Code,"MissingWorkerOutcome");AssertEq(result.Failed,2);AssertEq(launcher.Calls,2);
+    const slow=new FailureLauncher{Mode:2,Calls:0};
+    config.StopOnError=true;
+    const stopped=Adk.RunParallelBlocking(MakeTasks(2),slow,Adk.DefaultConfig(),config);
+    Assert(!stopped.Ok);AssertEq(stopped.Code,"WorkerCancelled");AssertEq(stopped.Failed,1);AssertEq(stopped.Skipped,1);AssertEq(slow.Calls,1);
+}
+@Test
+fn ParallelBoundsAndEmptyNoLaunch(){
+    const launcher=new FailureLauncher{Mode:0,Calls:0};
+    const config=Adk.DefaultParallelConfig();config.MaxWorkers=0;
+    AssertEq(Adk.RunParallelBlocking(MakeTasks(1),launcher,Adk.DefaultConfig(),config).Code,"InvalidMaxWorkers");
+    config.MaxWorkers=65;
+    AssertEq(Adk.RunParallelBlocking(MakeTasks(1),launcher,Adk.DefaultConfig(),config).Code,"InvalidMaxWorkers");
+    config.MaxWorkers=1;config.WaveTimeoutMs=0;
+    AssertEq(Adk.RunParallelBlocking(MakeTasks(1),launcher,Adk.DefaultConfig(),config).Code,"InvalidWaveTimeoutMs");
+    config.WaveTimeoutMs=200;config.MaxAgents=1;
+    AssertEq(Adk.RunParallelBlocking(MakeTasks(2),launcher,Adk.DefaultConfig(),config).Code,"TooManyAgents");
+    Assert(Adk.RunParallelBlocking(MakeTasks(0),launcher,Adk.DefaultConfig(),config).Ok);
+    AssertEq(launcher.Calls,0);
+}
+
+class LongModel implements Adk.Model {
+    fn Generate(bodyJson:string,sink:Adk.TextSink)->ai.ChatResponse {
+      return ai.ParseChatResponse(r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"},"finish_reason":"stop"}]}"#,65536);
+    }
+}
+fn LongWorker(request:string,reply:Channel<string>){
+    reply.Send(Adk.ExecuteBlockingParallelJob(request,new LongModel{},new EmptyTools{},new LocalPolicy{}));
+}
+class LongLauncher implements Adk.BlockingParallelLauncher {
+    Calls:int32;
+    fn Launch(token:CancellationToken,request:string,reply:Channel<string>)->Task{
+      self.Calls+=1;return Task.LaunchScopedWith(token,LongWorker,request,reply);
+    }
+}
+@Test
+fn ParallelOutcomeAndRetentionBudgetsFailClosed(){
+    const launcher=new LongLauncher{Calls:0};
+    const p=Adk.DefaultParallelConfig();p.MaxWorkers=1;p.MaxOutcomeBytes=1024;
+    const oversized=Adk.RunParallelBlocking(MakeTasks(1),launcher,Adk.DefaultConfig(),p);
+    Assert(!oversized.Ok);AssertEq(oversized.Code,"OutcomeTooLarge");AssertEq(launcher.Calls,1);AssertEq(oversized.Outcomes.Get(0).Text,"");
+    p.MaxOutcomeBytes=1048576;p.MaxRetainedBytes=1024;p.KeepEvents=false;
+    const retained=Adk.RunParallelBlocking(MakeTasks(4),launcher,Adk.DefaultConfig(),p);
+    Assert(!retained.Ok);AssertEq(retained.Code,"OutcomeBudgetExceeded");AssertEq(retained.Skipped,3);
+    AssertEq(retained.Outcomes.Get(0).SessionId,"agent-0");AssertEq(launcher.Calls,2);
+}

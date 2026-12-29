@@ -98,8 +98,10 @@ if (assembled.Ok) { return assembled.Response; }
 | `RunGuarded` / `LoopGuarded` / `RunStreamGuarded` / `LoopStreamGuarded` | Same as above with a `Policy` that can veto model requests or tool calls. |
 | `RunSequential(agents, model, tools, session, input, config)` | Run 1–32 agents in order on one shared session; each stage receives the previous stage's final text as its user message. |
 | `NewParallelTask(agent, input, sessionId)` | Create a batch task; an empty `sessionId` defaults to `agent-<index>`. |
-| `DefaultParallelConfig()` | Parallel batch limits: `MaxAgents` 128 (configurable 1–1,000,000), `StopOnError` false, `KeepEvents` true. |
-| `RunParallel(tasks, model, tools, config, parallel)` / `RunParallelGuarded(..., policy)` | Run a bounded batch of independent agents, each on its own fresh session; returns `ParallelResult` with per-agent `AgentOutcome` entries. |
+| `DefaultParallelConfig()` | Batch limit 128 (1–1,000,000); blocking `MaxWorkers` 8 (1–64), wave timeout 60s, outcome 1MiB, retained 16MiB; keep events. |
+| `RunSerialBatch(tasks, model, tools, config, parallel)` / `RunSerialBatchGuarded(..., policy)` | Explicitly serial batch using the same stateful adapters, fresh session per task. |
+| `RunParallelBlocking(tasks, launcher, config, parallel)` | Actual bounded blocking-worker waves using independent worker-owned adapters, copied indexed results in input order. |
+| `ExecuteBlockingParallelJob(request, model, tools, policy)` | Execute one validated copied job inside a worker and return its capped indexed result JSON. |
 | `NewStreamAssembler(...)` / `DefaultStreamAssembler()` | Bounded SSE stream assembler state (event/total/event-count/call limits). |
 | `FeedAssembler(state, chunk, sink)` / `FinishAssembler(state)` | Feed raw SSE bytes (forwards validated content deltas to `sink`), then finalize into `StreamResult { Ok, Code, Response }`. |
 | `EventJson(event)` / `ResultJson(result)` | Render telemetry JSON for one event or an entire run result. |
@@ -150,7 +152,7 @@ Result classes:
 - `StreamAssembler { Decoder, Tools, Content, Usage, Valid, Error }` — feed
   state; one-shot (further `Feed`/`Finish` after a terminal `Finish` fail).
   `Finish` maps `ai.CompletedToolCall` entries into OpenAI `tool_calls` JSON.
-- `ParallelTask { Agent, Input, SessionId }`, `ParallelConfig { MaxAgents, StopOnError, KeepEvents }`,
+- `ParallelTask { Agent, Input, SessionId }`, `ParallelConfig { MaxAgents, MaxWorkers, WaveTimeoutMs, MaxOutcomeBytes, MaxRetainedBytes, StopOnError, KeepEvents }`,
   `AgentOutcome { Index, SessionId, Ok, Code, Text, FinishReason, Steps, PromptTokens, CompletionTokens, TotalTokens, DurationMs, Events }`,
   `ParallelResult { Ok, Code, Total, Succeeded, Failed, Skipped, Steps, PromptTokens, CompletionTokens, TotalTokens, DurationMs, Outcomes }`.
 
@@ -218,22 +220,38 @@ Result classes:
   not register a tool unless the caller may execute the action the model
   requests; authorization, credentials and side-effect policy stay in the
   `Toolset`/`Model`/`Policy` implementation.
-- `RunParallel` validates `MaxAgents` 1–1,000,000 (`InvalidMaxAgents`),
-  task count ≤ `MaxAgents` (`TooManyAgents`) and the run config; rejected
-  batches execute nothing and report `Skipped = Total`. Every task runs on a
-  fresh session (`sessionId` or `agent-<index>`) with the given `Policy`.
-  `StopOnError: false` (default) runs all tasks and records failures per
-  outcome; `StopOnError: true` stops at the first failure and marks the rest
-  `Skipped`. `Ok` is true only when `Failed == 0`; `Code` is the first failure
-  code. `KeepEvents: false` drops per-outcome events to bound memory while
-  keeping aggregated steps/tokens. An empty batch is a successful no-op.
-- Execution semantics: in Wang 1.0.10 the checker rejects capturing class and
-  interface values (including `Model`/`Toolset`) into `Task.Launch` or
-  `wang func` (`E_TASK_CAPTURE_UNSAFE`), so `RunParallel` currently executes
-  the batch sequentially on the calling thread. The batch API, caps and result
-  contract are complete and parallel-ready, but it does not deliver
-  multi-threaded throughput or 1,000,000 concurrent threads; memory scales with
-  the tasks list and retained outcomes.
+- `RunSerialBatch` and `RunSerialBatchGuarded` retain ordered, sequential
+  behavior with shared mutable adapters. The formerly misleading serial
+  `RunParallel` / `RunParallelGuarded` names are intentionally removed;
+  migrate existing stateful callers to these explicitly serial names.
+- `RunParallelBlocking` is actual bounded concurrent work for **synchronous**
+  models/tools. A trusted coordinator-local `BlockingParallelLauncher`
+  implements `Launch(token, copiedRequest, reply: Channel<string>) -> Task`.
+  It must launch exactly one named scoped worker and return that handle; the
+  worker constructs its own Model/Toolset/Policy (and `ExecuteBlockingParallelJob`
+  creates a fresh Session), then sends exactly one returned string. The
+  coordinator never captures the launcher or arbitrary interfaces in another
+  task. The launcher is trusted application code, not a sandbox.
+- `MaxAgents` 1–1,000,000 bounds input batch count, **not parallelism**;
+  `MaxWorkers` 1–64 bounds active admitted jobs, default8. Each wave admits
+  at most this many tasks, then joins/drains every admitted task. `StopOnError`
+  stops future waves after observed failure, not already admitted jobs. The
+  cancellation token is shared within the wave, default 60s (1–60,000ms),
+  cooperative only; custom blocking code must honor cancellation and bound its
+  own I/O. No automatic batch replay, though existing explicitly configured
+  model retry policy remains in effect. Missing, malformed, wrong-index,
+  oversized and cancelled outcomes are explicit failures; indices and result
+  order are stable. An empty batch is a successful no-op.
+- Copied request ≤1MiB, session id ≤128 UTF-8 bytes, result 1KiB–1MiB, retained
+  logical budget 1KiB–64MiB (default16MiB), includes minimum logical row charge
+  1KiB plus conservatively estimated escaped content. The actual memory heap
+  is not this byte count. An exhausted retained budget stops admission; completed
+  results whose payload cannot be kept are explicit `OutcomeBudgetExceeded`
+  failures, not retried. `KeepEvents:false` omits per-job event contents.
+- The blocking task adapter may use OS worker threads. It is **not** an
+  async/coroutine scheduler or provider throughput promise. `RunParallel`
+  is reserved for genuine coroutine-first nonblocking execution; not available
+  in this release. See [the reproducible blocking-worker receipt](docs/ParallelBlocking.md).
 - Telemetry helpers (`EventJson`/`ResultJson`) include message content; redact
   before shipping to untrusted sinks. The library itself logs nothing.
 - Not included: provider-specific options, Responses API, parallel tool
@@ -255,13 +273,20 @@ wang test tests/Resilience.test.wang --strict -j 1
 wang test tests/Resilience.test.wang --strict --native -j 1
 wang test tests/Parallel.test.wang --strict -j 1
 wang test tests/Parallel.test.wang --strict --native -j 1
-wang run examples/OfflineDemo.wang
-wang run tools/GenerateApi.wang
+wang test tests/ActualParallel.test.wang --strict -j 1
+wang test tests/ActualParallel.test.wang --wbc --strict -j 1
+CWANG=0 wang test tests/ActualParallel.test.wang --native --strict -j 1
 ```
+
+The exact v3 lock uses the existing AI commit; acquire it explicitly with
+`wang get . --install ai --commit 8f399788638d2e9a82cd90e50114d86f3473a4e4 --reachable`.
+For the offline demo or API generator, use an owned private copy and temporarily
+set its declared package entry to `examples/OfflineDemo.wang` or
+`tools/GenerateApi.wang`, then run `wang run .`; the current typed v3 loader
+refuses nested standalone source entrypoints. Restore the manifest.
 
 All tests use offline synthetic fixtures (scripted models, in-memory toolsets
 and a fake HTTP transport). No real provider, TLS, network I/O or paid call is
-performed. Verified on Windows amd64 with Wang 1.0.10: 53 VM tests and 53 native
-tests passed, zero unsupported.
+performed. Historical Windows amd64 Wang 1.0.10 receipt before this batch: 53 VM and 53 native tests passed. New blocking-worker scope is verified separately on [the exact current compiler and Mac arm64](docs/ParallelBlocking.md); no current Windows execution claim.
 
 MIT license.

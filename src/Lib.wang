@@ -1134,6 +1134,10 @@ pub class ParallelTask {
 
 pub class ParallelConfig {
     MaxAgents: int32;
+    MaxWorkers: int32;
+    WaveTimeoutMs: int32;
+    MaxOutcomeBytes: int32;
+    MaxRetainedBytes: int64;
     StopOnError: bool;
     KeepEvents: bool;
 }
@@ -1173,16 +1177,16 @@ pub fn NewParallelTask(agent: Agent, input: string, sessionId: string) -> Parall
     return new ParallelTask { Agent: new Agent { Name: agent.Name, Model: agent.Model, Instruction: agent.Instruction, MaxSteps: agent.MaxSteps }, Input: input, SessionId: sessionId };
 }
 
-// @api Default parallel batch limits: at most 128 agents, keep running after failures, keep per-agent events. | 默认并行批次限制：最多 128 个智能体，失败后继续执行，保留每个智能体的事件。
+// @api Default batch limits: 128 tasks, eight blocking workers, 60s cooperative wave timeout, 1MiB copied outcome, 16MiB retained budget; keep events. | 默认批次上限：128 个任务、8 个阻塞 worker、每波 60 秒协作取消、单结果 1MiB、保留结果16MiB，保留事件。
 pub fn DefaultParallelConfig() -> ParallelConfig {
-    return new ParallelConfig { MaxAgents: 128, StopOnError: false, KeepEvents: true };
+    return new ParallelConfig { MaxAgents: 128, MaxWorkers: 8, WaveTimeoutMs: 60000, MaxOutcomeBytes: 1048576, MaxRetainedBytes: 16777216, StopOnError: false, KeepEvents: true };
 }
 
 fn ParallelFailed(code: string, total: int32, started: int64) -> ParallelResult {
     return new ParallelResult { Ok: false, Code: code, Total: total, Succeeded: 0, Failed: 0, Skipped: total, Steps: 0, PromptTokens: 0, CompletionTokens: 0, TotalTokens: 0, DurationMs: Time.NowMs() - started, Outcomes: List.New() };
 }
 
-fn ExecuteParallel(tasks: List<ParallelTask>, model: Model, tools: Toolset, config: RunConfig, parallel: ParallelConfig, policy: Policy) -> ParallelResult {
+fn ExecuteSerialBatch(tasks: List<ParallelTask>, model: Model, tools: Toolset, config: RunConfig, parallel: ParallelConfig, policy: Policy) -> ParallelResult {
     const started = Time.NowMs();
     const total = tasks.Len();
     if (parallel.MaxAgents < 1 || parallel.MaxAgents > 1000000) { return ParallelFailed("InvalidMaxAgents", total, started); }
@@ -1237,12 +1241,225 @@ fn ExecuteParallel(tasks: List<ParallelTask>, model: Model, tools: Toolset, conf
     return new ParallelResult { Ok: ok, Code: code, Total: total, Succeeded: succeeded, Failed: failed, Skipped: skipped, Steps: steps, PromptTokens: promptTokens, CompletionTokens: completionTokens, TotalTokens: totalTokens, DurationMs: Time.NowMs() - started, Outcomes: outcomes };
 }
 
-// @api Run a batch of independent agents, each on a fresh session, capped by ParallelConfig.MaxAgents (default 128, max 1000000). | 运行一批独立智能体，各自使用独立会话，受 ParallelConfig.MaxAgents 限制（默认 128，最大 1000000）。
-pub fn RunParallel(tasks: List<ParallelTask>, model: Model, tools: Toolset, config: RunConfig, parallel: ParallelConfig) -> ParallelResult {
-    return ExecuteParallel(tasks, model, tools, config, parallel, new AllowAll {});
+// @api Run agents serially on fresh sessions using the same stateful model/tools; MaxAgents bounds the batch. | 顺序运行各自新会话中的智能体，共用有状态的模型和工具；MaxAgents 限制批次。
+pub fn RunSerialBatch(tasks: List<ParallelTask>, model: Model, tools: Toolset, config: RunConfig, parallel: ParallelConfig) -> ParallelResult {
+    return ExecuteSerialBatch(tasks, model, tools, config, parallel, new AllowAll {});
 }
 
-// @api Run a batch of independent agents under a policy, each on a fresh session, capped by ParallelConfig.MaxAgents. | 在策略约束下运行一批独立智能体，各自使用独立会话，受 ParallelConfig.MaxAgents 限制。
-pub fn RunParallelGuarded(tasks: List<ParallelTask>, model: Model, tools: Toolset, config: RunConfig, parallel: ParallelConfig, policy: Policy) -> ParallelResult {
-    return ExecuteParallel(tasks, model, tools, config, parallel, policy);
+// @api Run a serial batch on fresh sessions using shared stateful model/tools/policy. | 顺序运行各自新会话中的智能体，共用同一个有状态模型、工具与策略。
+pub fn RunSerialBatchGuarded(tasks: List<ParallelTask>, model: Model, tools: Toolset, config: RunConfig, parallel: ParallelConfig, policy: Policy) -> ParallelResult {
+    return ExecuteSerialBatch(tasks, model, tools, config, parallel, policy);
+}
+
+// The launcher is a trusted coordinator-local adapter, never a worker capture.
+// It must launch exactly one named scoped worker with the supplied token,
+// copied request and capacity-one reply channel, and return that Task.
+pub interface BlockingParallelLauncher {
+    fn Launch(token: CancellationToken, request: string, reply: Channel<string>) -> Task;
+}
+
+fn PutInt(object: json, key: string, value: int64) { Json.Put(object, key, Json.FromI64(value)); }
+fn PutText(object: json, key: string, value: string) { Json.Put(object, key, Json.FromString(value)); }
+fn IntIn(object: json, key: string, lo: int64, hi: int64) -> bool {
+    const value = Json.Get(object, key);
+    if (Json.Type(value) != "int") { return false; }
+    const number = Json.AsI64(value);
+    return number >= lo && number <= hi;
+}
+fn TextField(object: json, key: string) -> bool { return Json.Type(Json.Get(object, key)) == "string"; }
+fn FieldInt(object: json, key: string) -> int64 { return Json.AsI64(Json.Get(object, key)); }
+fn FieldText(object: json, key: string) -> string { return Json.AsString(Json.Get(object, key)); }
+
+fn RequestConfig(config: RunConfig) -> json {
+    const o = Json.Object();
+    PutInt(o,"steps",config.MaxSteps); PutInt(o,"completion",config.MaxCompletionTokens);
+    PutInt(o,"request",config.MaxRequestBytes); PutInt(o,"response",config.MaxResponseBytes);
+    PutInt(o,"argument",config.MaxArgumentBytes); PutInt(o,"toolOutput",config.MaxToolOutputBytes);
+    PutInt(o,"totalTokens",config.MaxTotalTokens); PutInt(o,"toolCalls",config.MaxToolCalls);
+    PutInt(o,"context",config.MaxContextMessages);
+    const retry = Json.Object();
+    PutInt(retry,"attempts",config.Retry.MaxAttempts); PutInt(retry,"base",config.Retry.BaseDelayMs);
+    PutInt(retry,"max",config.Retry.MaxDelayMs); PutText(retry,"mode",config.Retry.RetryMode);
+    PutText(retry,"codes",config.Retry.RetryCodes); Json.Put(o,"retry",retry);
+    return o;
+}
+fn ValidRequestConfig(o: json) -> bool {
+    if (Json.Type(o)!="object" || Json.Len(o)!=10) { return false; }
+    for key in ["steps","completion","request","response","argument","toolOutput","toolCalls","context"] {
+        if (!IntIn(o,key,0,2147483647)) { return false; }
+    }
+    if (!IntIn(o,"totalTokens",0,9223372036854775807)) { return false; }
+    const retry=Json.Get(o,"retry");
+    if (Json.Type(retry)!="object" || Json.Len(retry)!=5 || !TextField(retry,"mode") || !TextField(retry,"codes")) { return false; }
+    for key in ["attempts","base","max"] { if (!IntIn(retry,key,0,2147483647)) { return false; } }
+    return true;
+}
+fn ReadRequestConfig(o: json) -> RunConfig {
+    const retry=Json.Get(o,"retry");
+    return new RunConfig {
+      MaxSteps:FieldInt(o,"steps") as int32, MaxCompletionTokens:FieldInt(o,"completion") as int32,
+      MaxRequestBytes:FieldInt(o,"request") as int32, MaxResponseBytes:FieldInt(o,"response") as int32,
+      MaxArgumentBytes:FieldInt(o,"argument") as int32, MaxToolOutputBytes:FieldInt(o,"toolOutput") as int32,
+      MaxTotalTokens:FieldInt(o,"totalTokens"),MaxToolCalls:FieldInt(o,"toolCalls") as int32,
+      MaxContextMessages:FieldInt(o,"context") as int32,
+      Retry:new RetryPolicy { MaxAttempts:FieldInt(retry,"attempts") as int32, BaseDelayMs:FieldInt(retry,"base") as int32,
+        MaxDelayMs:FieldInt(retry,"max") as int32, RetryMode:FieldText(retry,"mode"), RetryCodes:FieldText(retry,"codes") }
+    };
+}
+fn TaskSession(task: ParallelTask, index: int32) -> string {
+    if (task.SessionId=="" || task.SessionId.AsBytes().Len()>128) { return "agent-"+ToString(index); }
+    return task.SessionId;
+}
+fn BuildJob(task: ParallelTask,index:int32,config:RunConfig,parallel:ParallelConfig)->string {
+    // Avoid encoding oversized strings before the fixed envelope cap.
+    const raw=(task.Agent.Name.AsBytes().Len() as int64)+(task.Agent.Model.AsBytes().Len() as int64)+(task.Agent.Instruction.AsBytes().Len() as int64)+(task.Input.AsBytes().Len() as int64)+(task.SessionId.AsBytes().Len() as int64)+(config.Retry.RetryCodes.AsBytes().Len() as int64);
+    if (raw>1048576 || task.SessionId.AsBytes().Len()>128) { return ""; }
+    const o=Json.Object(); PutInt(o,"version",1); PutInt(o,"index",index);
+    PutText(o,"session",TaskSession(task,index)); PutText(o,"input",task.Input);
+    PutText(o,"name",task.Agent.Name); PutText(o,"model",task.Agent.Model); PutText(o,"instruction",task.Agent.Instruction);
+    PutInt(o,"agentSteps",task.Agent.MaxSteps); Json.Put(o,"config",RequestConfig(config));
+    Json.Put(o,"events",Json.FromBool(parallel.KeepEvents)); PutInt(o,"maxOutcome",parallel.MaxOutcomeBytes);
+    const text=Json.Stringify(o);
+    if (text.AsBytes().Len()>1048576) { return ""; }
+    return text;
+}
+fn ValidJob(o:json)->bool {
+    if (Json.Type(o)!="object" || Json.Len(o)!=11 || !IntIn(o,"version",1,1) ||
+        !IntIn(o,"index",0,999999) || !IntIn(o,"agentSteps",0,64) ||
+        !IntIn(o,"maxOutcome",1024,1048576) || Json.Type(Json.Get(o,"events"))!="bool") {return false;}
+    for key in ["session","input","name","model","instruction"] { if (!TextField(o,key)) {return false;} }
+    return FieldText(o,"session").AsBytes().Len()<=128 && ValidRequestConfig(Json.Get(o,"config"));
+}
+fn JobError(index:int32, code:string)->string {
+    const o=Json.Object();PutInt(o,"version",1);PutInt(o,"index",index);PutText(o,"error",code);return Json.Stringify(o);
+}
+fn RunOutcomeSize(result:RunResult,keep:bool)->int64 {
+    var count:int64=((result.Code.AsBytes().Len() as int64)+(result.Text.AsBytes().Len() as int64)+(result.FinishReason.AsBytes().Len() as int64))*6+512;
+    if (keep) {
+        if (result.Events.Len()>4096) {return 1048577;}
+        for i in 0..result.Events.Len() {
+            const e=result.Events.Get(i);
+            count+=((e.Kind.AsBytes().Len() as int64)+(e.Name.AsBytes().Len() as int64)+(e.CallId.AsBytes().Len() as int64)+(e.Content.AsBytes().Len() as int64)+(e.Code.AsBytes().Len() as int64))*6+160;
+            if (count>1048576){return count;}
+        }
+    }
+    return count;
+}
+
+// @api Execute one copied parallel job inside its worker with freshly owned adapters; return bounded indexed response JSON. | 在 worker 内用独立适配器执行一个复制任务，返回有界带索引 JSON。
+pub fn ExecuteBlockingParallelJob(request:string,model:Model,tools:Toolset,policy:Policy)->string {
+    if (!ValidJson(request,1048576)) {return JobError(-1,"InvalidWorkerRequest");}
+    const o=Json.Parse(request);
+    if (!ValidJob(o)) {return JobError(-1,"InvalidWorkerRequest");}
+    const index=FieldInt(o,"index") as int32;
+    const config=ReadRequestConfig(Json.Get(o,"config"));
+    const failure=ConfigError(config); if(failure!=""){return JobError(index,failure);}
+    const agent=new Agent{Name:FieldText(o,"name"),Model:FieldText(o,"model"),Instruction:FieldText(o,"instruction"),MaxSteps:FieldInt(o,"agentSteps") as int32};
+    const result=RunGuarded(agent,model,tools,NewSession(FieldText(o,"session")),FieldText(o,"input"),config,policy);
+    const keep=Json.AsBool(Json.Get(o,"events"));
+    const limit=FieldInt(o,"maxOutcome");
+    if (RunOutcomeSize(result,keep)>limit){return JobError(index,"OutcomeTooLarge");}
+    const events:List<Event> = List.New();
+    if (keep){for i in 0..result.Events.Len(){const e=result.Events.Get(i);events.Push(new Event{Kind:e.Kind,Step:e.Step,Name:e.Name,CallId:e.CallId,Ok:e.Ok,Content:e.Content,Code:e.Code});}}
+    const wireResult=new RunResult{Ok:result.Ok,Code:result.Code,Text:result.Text,FinishReason:result.FinishReason,Steps:result.Steps,Events:events,PromptTokens:result.PromptTokens,CompletionTokens:result.CompletionTokens,TotalTokens:result.TotalTokens,DurationMs:result.DurationMs};
+    const response=Json.Object();PutInt(response,"version",1);PutInt(response,"index",index);Json.Put(response,"result",Json.Parse(ResultJson(wireResult)));
+    const text=Json.Stringify(response);
+    if (text.AsBytes().Len()>limit){return JobError(index,"OutcomeTooLarge");}
+    return text;
+}
+fn OutcomeFailure(index:int32,session:string,code:string)->AgentOutcome {
+    return new AgentOutcome{Index:index,SessionId:session,Ok:false,Code:code,Text:"",FinishReason:"",Steps:0,PromptTokens:0,CompletionTokens:0,TotalTokens:0,DurationMs:0,Events:List.New()};
+}
+fn DecodeOutcome(text:string,index:int32,session:string,parallel:ParallelConfig)->AgentOutcome {
+    if(!ValidJson(text,parallel.MaxOutcomeBytes)){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}
+    const o=Json.Parse(text);
+    if(Json.Type(o)!="object" || Json.Len(o)!=3 || !IntIn(o,"version",1,1) || !IntIn(o,"index",index,index)){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}
+    if(TextField(o,"error")){const error=FieldText(o,"error");if(error=="OutcomeTooLarge"){return OutcomeFailure(index,session,error);}return OutcomeFailure(index,session,"WorkerFailed");}
+    const r=Json.Get(o,"result");
+    if(Json.Type(r)!="object" || Json.Len(r)!=10 || Json.Type(Json.Get(r,"ok"))!="bool" || !IntIn(r,"steps",0,64)){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}
+    for key in ["code","text","finishReason"]{if(!TextField(r,key)){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}}
+    for key in ["promptTokens","completionTokens","totalTokens","durationMs"]{if(!IntIn(r,key,0,9223372036854775807)){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}}
+    const row=Json.Get(r,"events");
+    if(Json.Type(row)!="array" || Json.Len(row)>4096 || (!parallel.KeepEvents && Json.Len(row)!=0)){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}
+    const events:List<Event> = List.New();
+    for i in 0..Json.Len(row){
+      const e=Json.Get(row,"["+ToString(i)+"]");
+      if(Json.Type(e)!="object" || Json.Len(e)!=7 || !IntIn(e,"step",0,64) || Json.Type(Json.Get(e,"ok"))!="bool"){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}
+      for key in ["kind","name","callId","content","code"]{if(!TextField(e,key)){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}}
+      events.Push(new Event{Kind:FieldText(e,"kind"), Step:FieldInt(e,"step") as int32, Name:FieldText(e,"name"), CallId:FieldText(e,"callId"), Ok:Json.AsBool(Json.Get(e,"ok")), Content:FieldText(e,"content"), Code:FieldText(e,"code")});
+    }
+    const ok=Json.AsBool(Json.Get(r,"ok")); const code=FieldText(r,"code");
+    if ((ok && code!="") || (!ok && code=="")){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}
+    return new AgentOutcome{Index:index,SessionId:session,Ok:ok,Code:code,Text:FieldText(r,"text"),FinishReason:FieldText(r,"finishReason"),Steps:FieldInt(r,"steps") as int32,PromptTokens:FieldInt(r,"promptTokens"),CompletionTokens:FieldInt(r,"completionTokens"),TotalTokens:FieldInt(r,"totalTokens"),DurationMs:FieldInt(r,"durationMs"),Events:events};
+}
+
+// Lexically own each Task rather than storing opaque handles in containers.
+// At most MaxWorkers recursive frames; all admitted workers joined on unwind.
+fn LaunchWave(tasks:List<ParallelTask>,launcher:BlockingParallelLauncher,config:RunConfig,parallel:ParallelConfig,token:CancellationToken,index:int32,end:int32)->List<AgentOutcome> {
+    if(index>=end || token.IsCancelled()){return List.New();}
+    const task=tasks.Get(index);
+    const session=TaskSession(task,index);
+    const request=BuildJob(task,index,config,parallel);
+    if(request==""){
+        var reversed:List<AgentOutcome> = List.New();
+        if(!parallel.StopOnError){reversed=LaunchWave(tasks,launcher,config,parallel,token,index+1,end);}
+        reversed.Push(OutcomeFailure(index,session,"WorkerRequestTooLarge"));
+        return reversed;
+    }
+    const channel:Channel<string> = Channel.Create(1);
+    const handle=launcher.Launch(token,request,channel);
+    const reversed=LaunchWave(tasks,launcher,config,parallel,token,index+1,end);
+    const done=handle.Join();
+    const count=channel.Len();
+    var outcome=OutcomeFailure(index,session,"WorkerFailed");
+    if(done && count==1){outcome=DecodeOutcome(channel.Receive(),index,session,parallel);}
+    else if(token.IsCancelled()){outcome=OutcomeFailure(index,session,"WorkerCancelled");}
+    else if(done){outcome=OutcomeFailure(index,session,"MissingWorkerOutcome");}
+    channel.Close();
+    reversed.Push(outcome);
+    return reversed;
+}
+
+// @api Run actual bounded blocking-worker waves through a trusted coordinator-local launcher; independent worker adapters, copied jobs/outcomes, input order and no batch replay. | 通过协调者本地可信 launcher 实际并行执行有界阻塞 worker 批次；worker 独立适配器、复制任务和结果、保持输入顺序且不重放。
+pub fn RunParallelBlocking(tasks:List<ParallelTask>,launcher:BlockingParallelLauncher,config:RunConfig,parallel:ParallelConfig)->ParallelResult {
+    const started=Time.NowMs();const total=tasks.Len();
+    if(parallel.MaxAgents<1||parallel.MaxAgents>1000000){return ParallelFailed("InvalidMaxAgents",total,started);}
+    if(total>parallel.MaxAgents){return ParallelFailed("TooManyAgents",total,started);}
+    if(parallel.MaxWorkers<1||parallel.MaxWorkers>64){return ParallelFailed("InvalidMaxWorkers",total,started);}
+    if(parallel.WaveTimeoutMs<1||parallel.WaveTimeoutMs>60000){return ParallelFailed("InvalidWaveTimeoutMs",total,started);}
+    if(parallel.MaxOutcomeBytes<1024||parallel.MaxOutcomeBytes>1048576||parallel.MaxRetainedBytes<1024||parallel.MaxRetainedBytes>67108864){return ParallelFailed("InvalidOutcomeBudget",total,started);}
+    const invalid=ConfigError(config);if(invalid!=""){return ParallelFailed(invalid,total,started);}
+    const outcomes:List<AgentOutcome> = List.New();
+    var succeeded:int32=0;var failed:int32=0;var steps:int32=0;var prompt:int64=0;var completion:int64=0;var tokens:int64=0;var retained:int64=0;
+    var code="";var index:int32=0;var stop=false;
+    while(index<total && !stop){
+      var width=parallel.MaxWorkers;
+      const remaining=parallel.MaxRetainedBytes-retained;
+      if(remaining<1024){if(code==""){code="OutcomeBudgetExceeded";}break;}
+      if((width as int64)*1024>remaining){width=(remaining/1024) as int32;}
+      var end=index+width;if(end>total){end=total;}
+      const admitted=end-index;
+      const token=Cancel.WithTimeout(parallel.WaveTimeoutMs);
+      const reversed=LaunchWave(tasks,launcher,config,parallel,token,index,end);
+      token.Cancel();
+      var j=reversed.Len()-1;
+      while(j>=0){
+          var outcome=reversed.Get(j);
+          // Charge bounded encoded payload plus fixed per-outcome overhead.
+          var charge:int64=1024+(outcome.SessionId.AsBytes().Len() as int64)*6+(outcome.Code.AsBytes().Len() as int64)*6+(outcome.Text.AsBytes().Len() as int64)*6+(outcome.FinishReason.AsBytes().Len() as int64)*6;
+          for k in 0..outcome.Events.Len(){const e=outcome.Events.Get(k);charge+=160+((e.Kind.AsBytes().Len() as int64)+(e.Name.AsBytes().Len() as int64)+(e.CallId.AsBytes().Len() as int64)+(e.Content.AsBytes().Len() as int64)+(e.Code.AsBytes().Len() as int64))*6;}
+          if(charge>parallel.MaxRetainedBytes-retained-(j as int64)*1024){
+              outcome=OutcomeFailure(outcome.Index,outcome.SessionId,"OutcomeBudgetExceeded");charge=1024;stop=true;
+          }
+          if(outcome.PromptTokens>9223372036854775807-prompt||outcome.CompletionTokens>9223372036854775807-completion||outcome.TotalTokens>9223372036854775807-tokens){
+              outcome=OutcomeFailure(outcome.Index,outcome.SessionId,"AggregateOverflow");stop=true;
+          }
+          retained+=charge;steps+=outcome.Steps;prompt+=outcome.PromptTokens;completion+=outcome.CompletionTokens;tokens+=outcome.TotalTokens;
+          if(outcome.Ok){succeeded+=1;}else{failed+=1;if(code==""){code=outcome.Code;}if(parallel.StopOnError){stop=true;}}
+          outcomes.Push(outcome);j-=1;
+      }
+      index+=reversed.Len();
+      if(reversed.Len()<admitted){stop=true;if(code==""){code="WaveCancelled";}}
+    }
+    return new ParallelResult{Ok:code=="",Code:code,Total:total,Succeeded:succeeded,Failed:failed,Skipped:total-outcomes.Len(),Steps:steps,PromptTokens:prompt,CompletionTokens:completion,TotalTokens:tokens,DurationMs:Time.NowMs()-started,Outcomes:outcomes};
 }

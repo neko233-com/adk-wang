@@ -4,11 +4,11 @@
 - Follow Wang canonical `const` / `var`, `@Test`, PascalCase names and exact import paths where the current compiler supports them.
 - Prefer local incremental checks; reuse the configured shared dependency cache. Keep logs, temporary fixtures and generated build data out of commits.
 - Update the skill when public APIs, failure semantics, dependencies, or verification commands change.
-- Every `pub fn` in `src/Lib.wang` needs a `// @api <English> | <中文>` comment line directly above it; `wang run tools/GenerateApi.wang` regenerates `docs/API.html` from those.
+- Every `pub fn` in `src/Lib.wang` needs a `// @api <English> | <中文>` comment line directly above it; Run the existing API generator in an owned private copy with declared entry `tools/GenerateApi.wang` and `wang run .` to regenerate `docs/API.html`; restore the manifest. Current exact v3 scope rejects nested standalone entrypoints.
 - Wang ownership: interface/class parameters cannot be stored into fields or containers (`E_BORROW_ESCAPE`); pass `Model`/`Toolset`/`TextSink`/`Policy` as parameters, and construct `OpenAiClient.Transport` from an owned value at the call site.
 - In `wang test`, `Time.NowMs()` does not advance across `Time.SleepMs`; test backoff via `RetryDelayMs` instead of wall-clock duration.
 - Version bumps are patch-only (`0.1.0` → `0.1.1`); do not jump minor versions in a single change.
-- Wang 1.0.10 blocks capturing class/interface values (`Model`, `Toolset`, `Policy`, `TextSink`) into `Task.Launch`/`wang func` (`E_TASK_CAPTURE_UNSAFE`); `RunParallel` therefore executes batches sequentially for now. Do not claim multi-threaded speedup until the runtime allows safe shared handlers.
+- Do not share ordinary Model/Toolset/Policy interface/class captures across Task boundaries. `RunSerialBatch` is explicitly serial; `RunParallelBlocking` uses a coordinator-local trusted launcher and worker-owned adapters with bounded copied jobs/results. Never advertise this blocking-worker mode as coroutine scheduling. `RunParallel` is reserved for an actual coroutine-first API.
 - Library code performs no network I/O, logs no prompts/tool results/credentials and stores no API keys. Keep the core transport-agnostic.
 
 <!-- wang-cwang-policy:v2 -->

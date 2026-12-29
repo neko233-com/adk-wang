@@ -113,7 +113,7 @@ fn ParallelBatchRunsEachTaskOnFreshSession() {
     tasks.Push(Adk.NewParallelTask(ParAgent(), "hi-0", ""));
     tasks.Push(Adk.NewParallelTask(ParAgent(), "hi-1", "custom-7"));
     tasks.Push(Adk.NewParallelTask(ParAgent(), "hi-2", ""));
-    const result = Adk.RunParallel(tasks, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), parallel);
+    const result = Adk.RunSerialBatch(tasks, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), parallel);
     Assert(result.Ok);
     AssertEq(result.Code, "");
     AssertEq(result.Total, 3);
@@ -157,7 +157,7 @@ fn ParallelRejectsBatchesBeyondCap() {
         i += 1;
     }
     const model = ParReplies(List.New());
-    const rejected = Adk.RunParallel(tasks, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), Adk.DefaultParallelConfig());
+    const rejected = Adk.RunSerialBatch(tasks, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), Adk.DefaultParallelConfig());
     Assert(!rejected.Ok);
     AssertEq(rejected.Code, "TooManyAgents");
     AssertEq(rejected.Total, 129);
@@ -173,7 +173,7 @@ fn ParallelRejectsBatchesBeyondCap() {
     AssertEq(small.Input, "hi");
     const parallel = Adk.DefaultParallelConfig();
     parallel.MaxAgents = 2;
-    const rejectedSmall = Adk.RunParallel(three, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), parallel);
+    const rejectedSmall = Adk.RunSerialBatch(three, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), parallel);
     Assert(!rejectedSmall.Ok);
     AssertEq(rejectedSmall.Code, "TooManyAgents");
     AssertEq(model.Seen.Len(), 0);
@@ -187,7 +187,7 @@ fn ParallelRejectsBatchesBeyondCap() {
         k += 1;
     }
     const fullModel = ParReplies(replies);
-    const fullResult = Adk.RunParallel(full, fullModel, new ParTools { Calls: 0 }, Adk.DefaultConfig(), Adk.DefaultParallelConfig());
+    const fullResult = Adk.RunSerialBatch(full, fullModel, new ParTools { Calls: 0 }, Adk.DefaultConfig(), Adk.DefaultParallelConfig());
     Assert(fullResult.Ok);
     AssertEq(fullResult.Total, 128);
     AssertEq(fullResult.Succeeded, 128);
@@ -204,23 +204,23 @@ fn ParallelValidatesCapConfigAndMillionBoundary() {
     const model = ParReplies(List.New());
     const zero = Adk.DefaultParallelConfig();
     zero.MaxAgents = 0;
-    const r0 = Adk.RunParallel(empty, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), zero);
+    const r0 = Adk.RunSerialBatch(empty, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), zero);
     Assert(!r0.Ok);
     AssertEq(r0.Code, "InvalidMaxAgents");
     const over = Adk.DefaultParallelConfig();
     over.MaxAgents = 1000001;
-    const r1 = Adk.RunParallel(empty, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), over);
+    const r1 = Adk.RunSerialBatch(empty, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), over);
     Assert(!r1.Ok);
     AssertEq(r1.Code, "InvalidMaxAgents");
     const neg = Adk.DefaultParallelConfig();
     neg.MaxAgents = -5;
-    const r2 = Adk.RunParallel(empty, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), neg);
+    const r2 = Adk.RunSerialBatch(empty, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), neg);
     Assert(!r2.Ok);
     AssertEq(r2.Code, "InvalidMaxAgents");
     // 1,000,000 is the inclusive upper bound; an empty batch is a successful no-op.
     const maxed = Adk.DefaultParallelConfig();
     maxed.MaxAgents = 1000000;
-    const r3 = Adk.RunParallel(empty, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), maxed);
+    const r3 = Adk.RunSerialBatch(empty, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), maxed);
     Assert(r3.Ok);
     AssertEq(r3.Total, 0);
     AssertEq(r3.Outcomes.Len(), 0);
@@ -228,12 +228,12 @@ fn ParallelValidatesCapConfigAndMillionBoundary() {
     replies.Push(ParTextReply("BIG"));
     const one: List<Adk.ParallelTask> = List.New();
     one.Push(Adk.NewParallelTask(ParAgent(), "hi", ""));
-    const r4 = Adk.RunParallel(one, ParReplies(replies), new ParTools { Calls: 0 }, Adk.DefaultConfig(), maxed);
+    const r4 = Adk.RunSerialBatch(one, ParReplies(replies), new ParTools { Calls: 0 }, Adk.DefaultConfig(), maxed);
     Assert(r4.Ok);
     AssertEq(r4.Outcomes.Get(0).Text, "BIG");
     const badConfig = Adk.DefaultConfig();
     badConfig.MaxSteps = 0;
-    const r5 = Adk.RunParallel(one, ParReplies(List.New()), new ParTools { Calls: 0 }, badConfig, Adk.DefaultParallelConfig());
+    const r5 = Adk.RunSerialBatch(one, ParReplies(List.New()), new ParTools { Calls: 0 }, badConfig, Adk.DefaultParallelConfig());
     Assert(!r5.Ok);
     AssertEq(r5.Code, "InvalidMaxSteps");
     AssertEq(r5.Skipped, 1);
@@ -253,7 +253,7 @@ fn ParallelStopOnErrorSkipsRemaining() {
     tasks.Push(Adk.NewParallelTask(ParAgent(), "hi-2", ""));
     const parallel = Adk.DefaultParallelConfig();
     parallel.StopOnError = true;
-    const result = Adk.RunParallel(tasks, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), parallel);
+    const result = Adk.RunSerialBatch(tasks, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), parallel);
     Assert(!result.Ok);
     AssertEq(result.Code, "Boom");
     AssertEq(result.Total, 3);
@@ -279,7 +279,7 @@ fn ParallelContinuesAfterFailureByDefault() {
     tasks.Push(Adk.NewParallelTask(ParAgent(), "hi-0", ""));
     tasks.Push(Adk.NewParallelTask(ParAgent(), "hi-1", ""));
     tasks.Push(Adk.NewParallelTask(ParAgent(), "hi-2", ""));
-    const result = Adk.RunParallel(tasks, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), Adk.DefaultParallelConfig());
+    const result = Adk.RunSerialBatch(tasks, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), Adk.DefaultParallelConfig());
     Assert(!result.Ok);
     AssertEq(result.Code, "Boom");
     AssertEq(result.Total, 3);
@@ -303,14 +303,14 @@ fn ParallelKeepEventsControlsPerAgentEvents() {
     tasks.Push(Adk.NewParallelTask(ParAgent(), "hi", ""));
     const lean = Adk.DefaultParallelConfig();
     lean.KeepEvents = false;
-    const leanResult = Adk.RunParallel(tasks, ParReplies(replies), new ParTools { Calls: 0 }, Adk.DefaultConfig(), lean);
+    const leanResult = Adk.RunSerialBatch(tasks, ParReplies(replies), new ParTools { Calls: 0 }, Adk.DefaultConfig(), lean);
     Assert(leanResult.Ok);
     AssertEq(leanResult.Outcomes.Get(0).Events.Len(), 0);
     AssertEq(leanResult.Outcomes.Get(0).Steps, 1);
     AssertEq(leanResult.Outcomes.Get(0).Text, "R0");
     const richReplies: List<string> = List.New();
     richReplies.Push(ParTextReply("R0"));
-    const richResult = Adk.RunParallel(tasks, ParReplies(richReplies), new ParTools { Calls: 0 }, Adk.DefaultConfig(), Adk.DefaultParallelConfig());
+    const richResult = Adk.RunSerialBatch(tasks, ParReplies(richReplies), new ParTools { Calls: 0 }, Adk.DefaultConfig(), Adk.DefaultParallelConfig());
     Assert(richResult.Ok);
     AssertEq(richResult.Outcomes.Get(0).Events.Len(), 1);
     AssertEq(richResult.Outcomes.Get(0).Events.Get(0).Kind, "final");
@@ -324,7 +324,7 @@ fn ParallelGuardedAppliesPolicyPerAgent() {
     tasks.Push(Adk.NewParallelTask(ParAgent(), "hi-1", ""));
     const denyModel = new ParPolicy { DenyModel: true, Checks: 0 };
     const blockedModel = ParReplies(List.New());
-    const blocked = Adk.RunParallelGuarded(tasks, blockedModel, new ParTools { Calls: 0 }, Adk.DefaultConfig(), Adk.DefaultParallelConfig(), denyModel);
+    const blocked = Adk.RunSerialBatchGuarded(tasks, blockedModel, new ParTools { Calls: 0 }, Adk.DefaultConfig(), Adk.DefaultParallelConfig(), denyModel);
     Assert(!blocked.Ok);
     AssertEq(blocked.Code, "ModelDenied");
     AssertEq(blocked.Failed, 2);
@@ -341,7 +341,7 @@ fn ParallelGuardedAppliesPolicyPerAgent() {
     const allow = new ParPolicy { DenyModel: false, Checks: 0 };
     const one: List<Adk.ParallelTask> = List.New();
     one.Push(Adk.NewParallelTask(ParAgent(), "hi", ""));
-    const okResult = Adk.RunParallelGuarded(one, ParReplies(replies), tools, Adk.DefaultConfig(), Adk.DefaultParallelConfig(), allow);
+    const okResult = Adk.RunSerialBatchGuarded(one, ParReplies(replies), tools, Adk.DefaultConfig(), Adk.DefaultParallelConfig(), allow);
     Assert(okResult.Ok);
     AssertEq(okResult.Outcomes.Get(0).Text, "Done");
     AssertEq(tools.Calls, 1);
@@ -353,7 +353,7 @@ fn ParallelRejectsEmptyTaskInput() {
     const tasks: List<Adk.ParallelTask> = List.New();
     tasks.Push(Adk.NewParallelTask(ParAgent(), "", ""));
     const model = ParReplies(List.New());
-    const result = Adk.RunParallel(tasks, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), Adk.DefaultParallelConfig());
+    const result = Adk.RunSerialBatch(tasks, model, new ParTools { Calls: 0 }, Adk.DefaultConfig(), Adk.DefaultParallelConfig());
     Assert(!result.Ok);
     AssertEq(result.Code, "EmptyUserMessage");
     AssertEq(result.Total, 1);
