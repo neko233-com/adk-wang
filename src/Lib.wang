@@ -280,6 +280,9 @@ pub class RunResult {
     Text: string;
     FinishReason: string;
     Steps: int32;
+    ModelAttempts: int64;
+    UsageComplete: bool;
+    UsageOverflow: bool;
     Events: List<Event>;
     PromptTokens: int64;
     CompletionTokens: int64;
@@ -293,6 +296,8 @@ class Trace {
     CompletionTokens: int64;
     TotalTokens: int64;
     Steps: int32;
+    ModelAttempts: int64;
+    UsageComplete: bool;
     ToolCalls: int32;
 
     fn Record(kind: string, step: int32, name: string, callId: string, ok: bool, content: string, code: string) {
@@ -308,13 +313,33 @@ class Trace {
     }
 
     fn AddUsage(usage: json) {
-        if (Json.Type(usage) != "object") { return; }
+        self.ModelAttempts += 1;
+        if (!TokenKnown(usage,"prompt_tokens") || !TokenKnown(usage,"completion_tokens") || !TokenKnown(usage,"total_tokens")) {self.UsageComplete=false;}
         self.PromptTokens += TokenInt(usage, "prompt_tokens");
         self.CompletionTokens += TokenInt(usage, "completion_tokens");
         self.TotalTokens += TokenInt(usage, "total_tokens");
     }
 }
 
+class UsageAggregate {
+    Attempts:int64; AttemptsComplete:bool;
+    Prompt:int64; Completion:int64; Total:int64;
+    Complete:bool; Overflow:bool;
+    fn Add(attempts:int64,attemptsComplete:bool,prompt:int64,completion:int64,total:int64,complete:bool,overflow:bool)->bool{
+        self.Attempts+=attempts;
+        if(!attemptsComplete){self.AttemptsComplete=false;}
+        if(!complete){self.Complete=false;}
+        var good=!overflow;
+        if(prompt>9223372036854775807-self.Prompt){good=false;}else{self.Prompt+=prompt;}
+        if(completion>9223372036854775807-self.Completion){good=false;}else{self.Completion+=completion;}
+        if(total>9223372036854775807-self.Total){good=false;}else{self.Total+=total;}
+        if(!good){self.Overflow=true;self.Complete=false;}
+        return good;
+    }
+}
+fn NewUsageAggregate()->UsageAggregate{
+    return new UsageAggregate{Attempts:0,AttemptsComplete:true,Prompt:0,Completion:0,Total:0,Complete:true,Overflow:false};
+}
 // ---------------------------------------------------------------- validation helpers
 
 fn ValidRole(role: string) -> bool {
@@ -392,6 +417,12 @@ fn ValidName(value: string, maxBytes: int32) -> bool {
     return true;
 }
 
+fn TokenKnown(usage:json,key:string)->bool{
+    if(Json.Type(usage)!="object"){return false;}
+    const v=Json.Get(usage,key);
+    if(Json.Type(v)!="int"){return false;}
+    const value=Json.AsI64(v);return value>=0&&value<=9007199254740991;
+}
 fn TokenInt(usage: json, key: string) -> int64 {
     const v = Json.Get(usage, key);
     if (Json.Type(v) != "int") { return 0; }
@@ -760,6 +791,9 @@ pub fn ResultJson(r: RunResult) -> string {
     Json.Put(o, "text", Json.FromString(r.Text));
     Json.Put(o, "finishReason", Json.FromString(r.FinishReason));
     Json.Put(o, "steps", Json.FromI64(r.Steps as int64));
+    Json.Put(o,"modelAttempts",Json.FromI64(r.ModelAttempts));
+    Json.Put(o,"usageComplete",Json.FromBool(r.UsageComplete));
+    Json.Put(o,"usageOverflow",Json.FromBool(r.UsageOverflow));
     Json.Put(o, "promptTokens", Json.FromI64(r.PromptTokens));
     Json.Put(o, "completionTokens", Json.FromI64(r.CompletionTokens));
     Json.Put(o, "totalTokens", Json.FromI64(r.TotalTokens));
@@ -804,9 +838,9 @@ pub fn FinishAssembler(state: StreamAssembler) -> StreamResult {
 // ---------------------------------------------------------------- runner internals
 
 fn Failed(code: string, started: int64) -> RunResult {
-    const trace = new Trace { Events: List.New(), PromptTokens: 0, CompletionTokens: 0, TotalTokens: 0, Steps: 0, ToolCalls: 0 };
+    const trace = new Trace { Events: List.New(), PromptTokens: 0, CompletionTokens: 0, TotalTokens: 0, Steps: 0, ModelAttempts:0, UsageComplete:true, ToolCalls: 0 };
     trace.Record("error", 0, "", "", false, "", code);
-    return new RunResult { Ok: false, Code: code, Text: "", FinishReason: "", Steps: 0, Events: trace.Events, PromptTokens: 0, CompletionTokens: 0, TotalTokens: 0, DurationMs: Time.NowMs() - started };
+    return new RunResult { Ok: false, Code: code, Text: "", FinishReason: "", Steps: 0, ModelAttempts:0, UsageComplete:true, UsageOverflow:false, Events: trace.Events, PromptTokens: 0, CompletionTokens: 0, TotalTokens: 0, DurationMs: Time.NowMs() - started };
 }
 
 fn RequestMessages(agent: Agent, session: Session, maxMessages: int32) -> string {
@@ -911,7 +945,7 @@ fn DispatchTools(tools: Toolset, schemas: json, session: Session, calls: json, c
 
 fn ExecuteLoop(agent: Agent, model: Model, tools: Toolset, session: Session, config: RunConfig, sink: TextSink, policy: Policy) -> RunResult {
     const started = Time.NowMs();
-    const trace = new Trace { Events: List.New(), PromptTokens: 0, CompletionTokens: 0, TotalTokens: 0, Steps: 0, ToolCalls: 0 };
+    const trace = new Trace { Events: List.New(), PromptTokens: 0, CompletionTokens: 0, TotalTokens: 0, Steps: 0, ModelAttempts:0, UsageComplete:true, ToolCalls: 0 };
     var ok = false;
     var code = "";
     var text = "";
@@ -1012,7 +1046,7 @@ fn ExecuteLoop(agent: Agent, model: Model, tools: Toolset, session: Session, con
             }
         }
     }
-    return new RunResult { Ok: ok, Code: code, Text: text, FinishReason: finishReason, Steps: trace.Steps, Events: trace.Events, PromptTokens: trace.PromptTokens, CompletionTokens: trace.CompletionTokens, TotalTokens: trace.TotalTokens, DurationMs: Time.NowMs() - started };
+    return new RunResult { Ok: ok, Code: code, Text: text, FinishReason: finishReason, Steps: trace.Steps, ModelAttempts:trace.ModelAttempts, UsageComplete:trace.UsageComplete, UsageOverflow:false, Events: trace.Events, PromptTokens: trace.PromptTokens, CompletionTokens: trace.CompletionTokens, TotalTokens: trace.TotalTokens, DurationMs: Time.NowMs() - started };
 }
 
 // ---------------------------------------------------------------- runner public API
@@ -1074,9 +1108,7 @@ pub fn RunSequential(agents: List<Agent>, model: Model, tools: Toolset, session:
     var text = "";
     var finishReason = "";
     var steps: int32 = 0;
-    var promptTokens: int64 = 0;
-    var completionTokens: int64 = 0;
-    var totalTokens: int64 = 0;
+    const usage=NewUsageAggregate();
     if (agents.Len() < 1) {
         code = "EmptyWorkflow";
     } else if (agents.Len() > 32) {
@@ -1101,13 +1133,11 @@ pub fn RunSequential(agents: List<Agent>, model: Model, tools: Toolset, session:
                     j += 1;
                 }
                 steps += result.Steps;
-                promptTokens += result.PromptTokens;
-                completionTokens += result.CompletionTokens;
-                totalTokens += result.TotalTokens;
+                const accounted=usage.Add(result.ModelAttempts,true,result.PromptTokens,result.CompletionTokens,result.TotalTokens,result.UsageComplete,result.UsageOverflow);
                 finishReason = result.FinishReason;
-                if (!result.Ok) {
+                if (!accounted || !result.Ok) {
                     failed = true;
-                    code = result.Code;
+                    code = result.Code;if(!accounted){code="AggregateOverflow";}
                 } else {
                     text = result.Text;
                     current = result.Text;
@@ -1121,7 +1151,7 @@ pub fn RunSequential(agents: List<Agent>, model: Model, tools: Toolset, session:
         const e = new Event { Kind: "error", Step: steps, Name: "", CallId: "", Ok: false, Content: "", Code: code };
         events.Push(e);
     }
-    return new RunResult { Ok: ok, Code: code, Text: text, FinishReason: finishReason, Steps: steps, Events: events, PromptTokens: promptTokens, CompletionTokens: completionTokens, TotalTokens: totalTokens, DurationMs: Time.NowMs() - started };
+    return new RunResult { Ok: ok, Code: code, Text: text, FinishReason: finishReason, Steps: steps, ModelAttempts:usage.Attempts, UsageComplete:usage.Complete, UsageOverflow:usage.Overflow, Events: events, PromptTokens:usage.Prompt, CompletionTokens:usage.Completion, TotalTokens:usage.Total, DurationMs: Time.NowMs() - started };
 }
 
 // ---------------------------------------------------------------- parallel batch
@@ -1150,6 +1180,10 @@ pub class AgentOutcome {
     Text: string;
     FinishReason: string;
     Steps: int32;
+    ModelAttempts: int64;
+    UsageComplete: bool;
+    UsageOverflow: bool;
+    AttemptsComplete: bool;
     PromptTokens: int64;
     CompletionTokens: int64;
     TotalTokens: int64;
@@ -1165,6 +1199,10 @@ pub class ParallelResult {
     Failed: int32;
     Skipped: int32;
     Steps: int32;
+    ModelAttempts: int64;
+    UsageComplete: bool;
+    UsageOverflow: bool;
+    AttemptsComplete: bool;
     PromptTokens: int64;
     CompletionTokens: int64;
     TotalTokens: int64;
@@ -1183,7 +1221,7 @@ pub fn DefaultParallelConfig() -> ParallelConfig {
 }
 
 fn ParallelFailed(code: string, total: int32, started: int64) -> ParallelResult {
-    return new ParallelResult { Ok: false, Code: code, Total: total, Succeeded: 0, Failed: 0, Skipped: total, Steps: 0, PromptTokens: 0, CompletionTokens: 0, TotalTokens: 0, DurationMs: Time.NowMs() - started, Outcomes: List.New() };
+    return new ParallelResult { Ok: false, Code: code, Total: total, Succeeded: 0, Failed: 0, Skipped: total, Steps: 0, ModelAttempts:0, AttemptsComplete:true, UsageComplete:true, UsageOverflow:false, PromptTokens: 0, CompletionTokens: 0, TotalTokens: 0, DurationMs: Time.NowMs() - started, Outcomes: List.New() };
 }
 
 fn ExecuteSerialBatch(tasks: List<ParallelTask>, model: Model, tools: Toolset, config: RunConfig, parallel: ParallelConfig, policy: Policy) -> ParallelResult {
@@ -1199,9 +1237,7 @@ fn ExecuteSerialBatch(tasks: List<ParallelTask>, model: Model, tools: Toolset, c
     var succeeded: int32 = 0;
     var failed: int32 = 0;
     var steps: int32 = 0;
-    var promptTokens: int64 = 0;
-    var completionTokens: int64 = 0;
-    var totalTokens: int64 = 0;
+    const usage=NewUsageAggregate();
     var i: int32 = 0;
     var stopped = false;
     while (i < total) {
@@ -1220,11 +1256,10 @@ fn ExecuteSerialBatch(tasks: List<ParallelTask>, model: Model, tools: Toolset, c
                 j += 1;
             }
         }
-        outcomes.Push(new AgentOutcome { Index: i, SessionId: sessionId, Ok: result.Ok, Code: result.Code, Text: result.Text, FinishReason: result.FinishReason, Steps: result.Steps, PromptTokens: result.PromptTokens, CompletionTokens: result.CompletionTokens, TotalTokens: result.TotalTokens, DurationMs: result.DurationMs, Events: outcomeEvents });
+        outcomes.Push(new AgentOutcome { Index: i, SessionId: sessionId, Ok: result.Ok, Code: result.Code, Text: result.Text, FinishReason: result.FinishReason, Steps: result.Steps, ModelAttempts:result.ModelAttempts, AttemptsComplete:true, UsageComplete:result.UsageComplete, UsageOverflow:result.UsageOverflow, PromptTokens: result.PromptTokens, CompletionTokens: result.CompletionTokens, TotalTokens: result.TotalTokens, DurationMs: result.DurationMs, Events: outcomeEvents });
         steps += result.Steps;
-        promptTokens += result.PromptTokens;
-        completionTokens += result.CompletionTokens;
-        totalTokens += result.TotalTokens;
+        const accounted=usage.Add(result.ModelAttempts,true,result.PromptTokens,result.CompletionTokens,result.TotalTokens,result.UsageComplete,result.UsageOverflow);
+        if(!accounted){ok=false;code="AggregateOverflow";stopped=true;}
         if (result.Ok) {
             succeeded += 1;
         } else {
@@ -1238,7 +1273,7 @@ fn ExecuteSerialBatch(tasks: List<ParallelTask>, model: Model, tools: Toolset, c
         i += 1;
     }
     const skipped = total - outcomes.Len();
-    return new ParallelResult { Ok: ok, Code: code, Total: total, Succeeded: succeeded, Failed: failed, Skipped: skipped, Steps: steps, PromptTokens: promptTokens, CompletionTokens: completionTokens, TotalTokens: totalTokens, DurationMs: Time.NowMs() - started, Outcomes: outcomes };
+    return new ParallelResult { Ok: ok, Code: code, Total: total, Succeeded: succeeded, Failed: failed, Skipped: skipped, Steps: steps, ModelAttempts:usage.Attempts, AttemptsComplete:usage.AttemptsComplete, UsageComplete:usage.Complete, UsageOverflow:usage.Overflow, PromptTokens:usage.Prompt, CompletionTokens:usage.Completion, TotalTokens:usage.Total, DurationMs: Time.NowMs() - started, Outcomes: outcomes };
 }
 
 // @api Run agents serially on fresh sessions using the same stateful model/tools; MaxAgents bounds the batch. | 顺序运行各自新会话中的智能体，共用有状态的模型和工具；MaxAgents 限制批次。
@@ -1314,7 +1349,7 @@ fn BuildJob(task: ParallelTask,index:int32,config:RunConfig,parallel:ParallelCon
     // Avoid encoding oversized strings before the fixed envelope cap.
     const raw=(task.Agent.Name.AsBytes().Len() as int64)+(task.Agent.Model.AsBytes().Len() as int64)+(task.Agent.Instruction.AsBytes().Len() as int64)+(task.Input.AsBytes().Len() as int64)+(task.SessionId.AsBytes().Len() as int64)+(config.Retry.RetryCodes.AsBytes().Len() as int64);
     if (raw>1048576 || task.SessionId.AsBytes().Len()>128) { return ""; }
-    const o=Json.Object(); PutInt(o,"version",1); PutInt(o,"index",index);
+    const o=Json.Object(); PutInt(o,"version",2); PutInt(o,"index",index);
     PutText(o,"session",TaskSession(task,index)); PutText(o,"input",task.Input);
     PutText(o,"name",task.Agent.Name); PutText(o,"model",task.Agent.Model); PutText(o,"instruction",task.Agent.Instruction);
     PutInt(o,"agentSteps",task.Agent.MaxSteps); Json.Put(o,"config",RequestConfig(config));
@@ -1324,14 +1359,21 @@ fn BuildJob(task: ParallelTask,index:int32,config:RunConfig,parallel:ParallelCon
     return text;
 }
 fn ValidJob(o:json)->bool {
-    if (Json.Type(o)!="object" || Json.Len(o)!=11 || !IntIn(o,"version",1,1) ||
+    if (Json.Type(o)!="object" || Json.Len(o)!=11 || !IntIn(o,"version",2,2) ||
         !IntIn(o,"index",0,999999) || !IntIn(o,"agentSteps",0,64) ||
         !IntIn(o,"maxOutcome",1024,1048576) || Json.Type(Json.Get(o,"events"))!="bool") {return false;}
     for key in ["session","input","name","model","instruction"] { if (!TextField(o,key)) {return false;} }
     return FieldText(o,"session").AsBytes().Len()<=128 && ValidRequestConfig(Json.Get(o,"config"));
 }
 fn JobError(index:int32, code:string)->string {
-    const o=Json.Object();PutInt(o,"version",1);PutInt(o,"index",index);PutText(o,"error",code);return Json.Stringify(o);
+    const o=Json.Object();PutInt(o,"version",2);PutInt(o,"index",index);PutText(o,"error",code);return Json.Stringify(o);
+}
+fn AccountedJobError(index:int32,code:string,result:RunResult)->string{
+    const o=Json.Object();PutInt(o,"version",2);PutInt(o,"index",index);PutText(o,"error",code);
+    const account=Json.Object();PutInt(account,"steps",result.Steps);PutInt(account,"modelAttempts",result.ModelAttempts);
+    PutInt(account,"promptTokens",result.PromptTokens);PutInt(account,"completionTokens",result.CompletionTokens);PutInt(account,"totalTokens",result.TotalTokens);
+    Json.Put(account,"usageComplete",Json.FromBool(result.UsageComplete));Json.Put(account,"usageOverflow",Json.FromBool(result.UsageOverflow));
+    Json.Put(o,"account",account);return Json.Stringify(o);
 }
 fn RunOutcomeSize(result:RunResult,keep:bool)->int64 {
     var count:int64=((result.Code.AsBytes().Len() as int64)+(result.Text.AsBytes().Len() as int64)+(result.FinishReason.AsBytes().Len() as int64))*6+512;
@@ -1358,25 +1400,47 @@ pub fn ExecuteBlockingParallelJob(request:string,model:Model,tools:Toolset,polic
     const result=RunGuarded(agent,model,tools,NewSession(FieldText(o,"session")),FieldText(o,"input"),config,policy);
     const keep=Json.AsBool(Json.Get(o,"events"));
     const limit=FieldInt(o,"maxOutcome");
-    if (RunOutcomeSize(result,keep)>limit){return JobError(index,"OutcomeTooLarge");}
+    if (RunOutcomeSize(result,keep)>limit){return AccountedJobError(index,"OutcomeTooLarge",result);}
     const events:List<Event> = List.New();
     if (keep){for i in 0..result.Events.Len(){const e=result.Events.Get(i);events.Push(new Event{Kind:e.Kind,Step:e.Step,Name:e.Name,CallId:e.CallId,Ok:e.Ok,Content:e.Content,Code:e.Code});}}
-    const wireResult=new RunResult{Ok:result.Ok,Code:result.Code,Text:result.Text,FinishReason:result.FinishReason,Steps:result.Steps,Events:events,PromptTokens:result.PromptTokens,CompletionTokens:result.CompletionTokens,TotalTokens:result.TotalTokens,DurationMs:result.DurationMs};
-    const response=Json.Object();PutInt(response,"version",1);PutInt(response,"index",index);Json.Put(response,"result",Json.Parse(ResultJson(wireResult)));
+    const wireResult=new RunResult{Ok:result.Ok,Code:result.Code,Text:result.Text,FinishReason:result.FinishReason,Steps:result.Steps,ModelAttempts:result.ModelAttempts,UsageComplete:result.UsageComplete,UsageOverflow:result.UsageOverflow,Events:events,PromptTokens:result.PromptTokens,CompletionTokens:result.CompletionTokens,TotalTokens:result.TotalTokens,DurationMs:result.DurationMs};
+    const response=Json.Object();PutInt(response,"version",2);PutInt(response,"index",index);Json.Put(response,"result",Json.Parse(ResultJson(wireResult)));
     const text=Json.Stringify(response);
-    if (text.AsBytes().Len()>limit){return JobError(index,"OutcomeTooLarge");}
+    if (text.AsBytes().Len()>limit){return AccountedJobError(index,"OutcomeTooLarge",result);}
     return text;
 }
 fn OutcomeFailure(index:int32,session:string,code:string)->AgentOutcome {
-    return new AgentOutcome{Index:index,SessionId:session,Ok:false,Code:code,Text:"",FinishReason:"",Steps:0,PromptTokens:0,CompletionTokens:0,TotalTokens:0,DurationMs:0,Events:List.New()};
+    return new AgentOutcome{Index:index,SessionId:session,Ok:false,Code:code,Text:"",FinishReason:"",Steps:0,ModelAttempts:0,AttemptsComplete:false,UsageComplete:false,UsageOverflow:false,PromptTokens:0,CompletionTokens:0,TotalTokens:0,DurationMs:0,Events:List.New()};
+}
+fn LocalOutcomeFailure(index:int32,session:string,code:string)->AgentOutcome{
+    return new AgentOutcome{Index:index,SessionId:session,Ok:false,Code:code,Text:"",FinishReason:"",Steps:0,ModelAttempts:0,AttemptsComplete:true,UsageComplete:true,UsageOverflow:false,PromptTokens:0,CompletionTokens:0,TotalTokens:0,DurationMs:0,Events:List.New()};
+}
+fn ValidAccount(a:json)->bool{
+    if(!IntIn(a,"steps",0,64)||!IntIn(a,"modelAttempts",0,512)||FieldInt(a,"modelAttempts")<FieldInt(a,"steps")||FieldInt(a,"modelAttempts")>FieldInt(a,"steps")*8||
+     Json.Type(Json.Get(a,"usageComplete"))!="bool"||Json.Type(Json.Get(a,"usageOverflow"))!="bool"){return false;}
+    if(Json.AsBool(Json.Get(a,"usageComplete"))&&Json.AsBool(Json.Get(a,"usageOverflow"))){return false;}
+    const bound=FieldInt(a,"modelAttempts")*9007199254740991;
+    for key in ["promptTokens","completionTokens","totalTokens"]{if(!IntIn(a,key,0,bound)){return false;}}
+    return true;
+}
+fn AccountedFailure(index:int32,session:string,code:string,a:json)->AgentOutcome{
+    return new AgentOutcome{Index:index,SessionId:session,Ok:false,Code:code,Text:"",FinishReason:"",Steps:FieldInt(a,"steps") as int32,ModelAttempts:FieldInt(a,"modelAttempts"),AttemptsComplete:true,UsageComplete:Json.AsBool(Json.Get(a,"usageComplete")),UsageOverflow:Json.AsBool(Json.Get(a,"usageOverflow")),PromptTokens:FieldInt(a,"promptTokens"),CompletionTokens:FieldInt(a,"completionTokens"),TotalTokens:FieldInt(a,"totalTokens"),DurationMs:0,Events:List.New()};
+}
+fn DiscardOutcome(row:AgentOutcome,code:string)->AgentOutcome{
+    return new AgentOutcome{Index:row.Index,SessionId:row.SessionId,Ok:false,Code:code,Text:"",FinishReason:"",Steps:row.Steps,ModelAttempts:row.ModelAttempts,AttemptsComplete:row.AttemptsComplete,UsageComplete:row.UsageComplete,UsageOverflow:row.UsageOverflow,PromptTokens:row.PromptTokens,CompletionTokens:row.CompletionTokens,TotalTokens:row.TotalTokens,DurationMs:row.DurationMs,Events:List.New()};
 }
 fn DecodeOutcome(text:string,index:int32,session:string,parallel:ParallelConfig)->AgentOutcome {
     if(!ValidJson(text,parallel.MaxOutcomeBytes)){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}
     const o=Json.Parse(text);
-    if(Json.Type(o)!="object" || Json.Len(o)!=3 || !IntIn(o,"version",1,1) || !IntIn(o,"index",index,index)){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}
-    if(TextField(o,"error")){const error=FieldText(o,"error");if(error=="OutcomeTooLarge"){return OutcomeFailure(index,session,error);}return OutcomeFailure(index,session,"WorkerFailed");}
+    if(Json.Type(o)!="object" || !IntIn(o,"version",2,2) || !IntIn(o,"index",index,index)){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}
+    if(TextField(o,"error")){
+      const error=FieldText(o,"error");const a=Json.Get(o,"account");
+      if(error=="OutcomeTooLarge"&&Json.Len(o)==4&&Json.Type(a)=="object"&&Json.Len(a)==7&&ValidAccount(a)){return AccountedFailure(index,session,error,a);}
+      return OutcomeFailure(index,session,"WorkerFailed");
+    }
+    if(Json.Len(o)!=3){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}
     const r=Json.Get(o,"result");
-    if(Json.Type(r)!="object" || Json.Len(r)!=10 || Json.Type(Json.Get(r,"ok"))!="bool" || !IntIn(r,"steps",0,64)){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}
+    if(Json.Type(r)!="object" || Json.Len(r)!=13 || Json.Type(Json.Get(r,"ok"))!="bool" || !ValidAccount(r)){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}
     for key in ["code","text","finishReason"]{if(!TextField(r,key)){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}}
     for key in ["promptTokens","completionTokens","totalTokens","durationMs"]{if(!IntIn(r,key,0,9223372036854775807)){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}}
     const row=Json.Get(r,"events");
@@ -1390,7 +1454,7 @@ fn DecodeOutcome(text:string,index:int32,session:string,parallel:ParallelConfig)
     }
     const ok=Json.AsBool(Json.Get(r,"ok")); const code=FieldText(r,"code");
     if ((ok && code!="") || (!ok && code=="")){return OutcomeFailure(index,session,"InvalidWorkerOutcome");}
-    return new AgentOutcome{Index:index,SessionId:session,Ok:ok,Code:code,Text:FieldText(r,"text"),FinishReason:FieldText(r,"finishReason"),Steps:FieldInt(r,"steps") as int32,PromptTokens:FieldInt(r,"promptTokens"),CompletionTokens:FieldInt(r,"completionTokens"),TotalTokens:FieldInt(r,"totalTokens"),DurationMs:FieldInt(r,"durationMs"),Events:events};
+    return new AgentOutcome{Index:index,SessionId:session,Ok:ok,Code:code,Text:FieldText(r,"text"),FinishReason:FieldText(r,"finishReason"),Steps:FieldInt(r,"steps") as int32,ModelAttempts:FieldInt(r,"modelAttempts"),AttemptsComplete:true,UsageComplete:Json.AsBool(Json.Get(r,"usageComplete")),UsageOverflow:Json.AsBool(Json.Get(r,"usageOverflow")),PromptTokens:FieldInt(r,"promptTokens"),CompletionTokens:FieldInt(r,"completionTokens"),TotalTokens:FieldInt(r,"totalTokens"),DurationMs:FieldInt(r,"durationMs"),Events:events};
 }
 
 // Lexically own each Task rather than storing opaque handles in containers.
@@ -1403,7 +1467,7 @@ fn LaunchWave(tasks:List<ParallelTask>,launcher:BlockingParallelLauncher,config:
     if(request==""){
         var reversed:List<AgentOutcome> = List.New();
         if(!parallel.StopOnError){reversed=LaunchWave(tasks,launcher,config,parallel,token,index+1,end);}
-        reversed.Push(OutcomeFailure(index,session,"WorkerRequestTooLarge"));
+        reversed.Push(LocalOutcomeFailure(index,session,"WorkerRequestTooLarge"));
         return reversed;
     }
     const channel:Channel<string> = Channel.Create(1);
@@ -1430,7 +1494,7 @@ pub fn RunParallelBlocking(tasks:List<ParallelTask>,launcher:BlockingParallelLau
     if(parallel.MaxOutcomeBytes<1024||parallel.MaxOutcomeBytes>1048576||parallel.MaxRetainedBytes<1024||parallel.MaxRetainedBytes>67108864){return ParallelFailed("InvalidOutcomeBudget",total,started);}
     const invalid=ConfigError(config);if(invalid!=""){return ParallelFailed(invalid,total,started);}
     const outcomes:List<AgentOutcome> = List.New();
-    var succeeded:int32=0;var failed:int32=0;var steps:int32=0;var prompt:int64=0;var completion:int64=0;var tokens:int64=0;var retained:int64=0;
+    var succeeded:int32=0;var failed:int32=0;var steps:int32=0;const usage=NewUsageAggregate();var retained:int64=0;
     var code="";var index:int32=0;var stop=false;
     while(index<total && !stop){
       var width=parallel.MaxWorkers;
@@ -1449,17 +1513,16 @@ pub fn RunParallelBlocking(tasks:List<ParallelTask>,launcher:BlockingParallelLau
           var charge:int64=1024+(outcome.SessionId.AsBytes().Len() as int64)*6+(outcome.Code.AsBytes().Len() as int64)*6+(outcome.Text.AsBytes().Len() as int64)*6+(outcome.FinishReason.AsBytes().Len() as int64)*6;
           for k in 0..outcome.Events.Len(){const e=outcome.Events.Get(k);charge+=160+((e.Kind.AsBytes().Len() as int64)+(e.Name.AsBytes().Len() as int64)+(e.CallId.AsBytes().Len() as int64)+(e.Content.AsBytes().Len() as int64)+(e.Code.AsBytes().Len() as int64))*6;}
           if(charge>parallel.MaxRetainedBytes-retained-(j as int64)*1024){
-              outcome=OutcomeFailure(outcome.Index,outcome.SessionId,"OutcomeBudgetExceeded");charge=1024;stop=true;
+              outcome=DiscardOutcome(outcome,"OutcomeBudgetExceeded");charge=1024;stop=true;
           }
-          if(outcome.PromptTokens>9223372036854775807-prompt||outcome.CompletionTokens>9223372036854775807-completion||outcome.TotalTokens>9223372036854775807-tokens){
-              outcome=OutcomeFailure(outcome.Index,outcome.SessionId,"AggregateOverflow");stop=true;
-          }
-          retained+=charge;steps+=outcome.Steps;prompt+=outcome.PromptTokens;completion+=outcome.CompletionTokens;tokens+=outcome.TotalTokens;
+          const accounted=usage.Add(outcome.ModelAttempts,outcome.AttemptsComplete,outcome.PromptTokens,outcome.CompletionTokens,outcome.TotalTokens,outcome.UsageComplete,outcome.UsageOverflow);
+          if(!accounted){outcome=DiscardOutcome(outcome,"AggregateOverflow");stop=true;}
+          retained+=charge;steps+=outcome.Steps;
           if(outcome.Ok){succeeded+=1;}else{failed+=1;if(code==""){code=outcome.Code;}if(parallel.StopOnError){stop=true;}}
           outcomes.Push(outcome);j-=1;
       }
       index+=reversed.Len();
       if(reversed.Len()<admitted){stop=true;if(code==""){code="WaveCancelled";}}
     }
-    return new ParallelResult{Ok:code=="",Code:code,Total:total,Succeeded:succeeded,Failed:failed,Skipped:total-outcomes.Len(),Steps:steps,PromptTokens:prompt,CompletionTokens:completion,TotalTokens:tokens,DurationMs:Time.NowMs()-started,Outcomes:outcomes};
+    return new ParallelResult{Ok:code=="",Code:code,Total:total,Succeeded:succeeded,Failed:failed,Skipped:total-outcomes.Len(),Steps:steps,ModelAttempts:usage.Attempts,AttemptsComplete:usage.AttemptsComplete,UsageComplete:usage.Complete,UsageOverflow:usage.Overflow,PromptTokens:usage.Prompt,CompletionTokens:usage.Completion,TotalTokens:usage.Total,DurationMs:Time.NowMs()-started,Outcomes:outcomes};
 }

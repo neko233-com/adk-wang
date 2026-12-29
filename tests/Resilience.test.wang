@@ -197,6 +197,7 @@ fn RetriesTransientThenSucceeds() {
     AssertEq(model.Next, 2);
     AssertEq(result.Steps, 1);
     AssertEq(result.TotalTokens, 17);
+    AssertEq(result.ModelAttempts,2);Assert(!result.UsageComplete);Assert(!result.UsageOverflow);
     AssertEq(result.Events.Len(), 2);
     AssertEq(result.Events.Get(0).Kind, "retry");
     AssertEq(result.Events.Get(0).Code, "RateLimit");
@@ -696,6 +697,7 @@ fn TelemetryJsonAndSessionClone() {
     AssertEq(Json.AsString(Json.Get(parsed, "finishReason")), "stop");
     AssertEq(Json.AsI64(Json.Get(parsed, "steps")), 1);
     AssertEq(Json.AsI64(Json.Get(parsed, "totalTokens")), 17);
+    AssertEq(Json.AsI64(Json.Get(parsed,"modelAttempts")),1);Assert(Json.AsBool(Json.Get(parsed,"usageComplete")));Assert(!Json.AsBool(Json.Get(parsed,"usageOverflow")));
     AssertEq(Json.Len(Json.Get(parsed, "events")), 1);
     AssertEq(Json.AsString(Json.Get(parsed, "events[0].kind")), "final");
     const eventParsed = Json.Parse(Adk.EventJson(result.Events.Get(0)));

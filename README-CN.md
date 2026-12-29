@@ -130,7 +130,7 @@ if (assembled.Ok) { return assembled.Response; }
 
 结果类：
 
-- `RunResult { Ok, Code, Text, FinishReason, Steps, Events, PromptTokens, CompletionTokens, TotalTokens, DurationMs }`
+- `RunResult { Ok, Code, Text, FinishReason, Steps, ModelAttempts, UsageComplete, UsageOverflow, Events, PromptTokens, CompletionTokens, TotalTokens, DurationMs }`
   — `Steps` 统计逻辑模型请求次数（重试不增加步数）；令牌计数累计所有尝试；
   `DurationMs` 为墙钟耗时。
 - `Event { Kind, Step, Name, CallId, Ok, Content, Code }` — `Kind` 取 `"model"`
@@ -144,8 +144,8 @@ if (assembled.Ok) { return assembled.Response; }
   一次性使用（终态 `Finish` 后再 `Feed`/`Finish` 失败）。`Finish` 把
   `ai.CompletedToolCall` 映射为 OpenAI `tool_calls` JSON。
 - `ParallelTask { Agent, Input, SessionId }`、`ParallelConfig { MaxAgents, MaxWorkers, WaveTimeoutMs, MaxOutcomeBytes, MaxRetainedBytes, StopOnError, KeepEvents }`、
-  `AgentOutcome { Index, SessionId, Ok, Code, Text, FinishReason, Steps, PromptTokens, CompletionTokens, TotalTokens, DurationMs, Events }`、
-  `ParallelResult { Ok, Code, Total, Succeeded, Failed, Skipped, Steps, PromptTokens, CompletionTokens, TotalTokens, DurationMs, Outcomes }`。
+  `AgentOutcome { Index, SessionId, Ok, Code, Text, FinishReason, Steps, ModelAttempts, AttemptsComplete, UsageComplete, UsageOverflow, PromptTokens, CompletionTokens, TotalTokens, DurationMs, Events }`、
+  `ParallelResult { Ok, Code, Total, Succeeded, Failed, Skipped, Steps, ModelAttempts, AttemptsComplete, UsageComplete, UsageOverflow, PromptTokens, CompletionTokens, TotalTokens, DurationMs, Outcomes }`。
 
 ## 契约与上限
 
@@ -211,6 +211,14 @@ if (assembled.Ok) { return assembled.Response; }
   任务完成或协作取消。每波默认60秒（1–60000毫秒），自定义同步 I/O 必须自行
   限时并遵守取消。禁止批次自动重放；原有显式模型重试策略另行生效。结果按输入
   顺序排列，缺失/错索引/非法/超限/取消均显式失败。
+- 计数与保留结果正文独立：`Steps` 是逻辑模型步骤，`ModelAttempts`
+  是实际 `Model.Generate` 调用次数（含显式重试），不是 HTTP 请求次数或费用。
+  `UsageComplete` 表示所有已尝试响应都含合法三项用量；缺失/非法只累加已知字段，
+  标记不完整。worker 已派发却缺失/非法/取消返回时 `AttemptsComplete:false`，
+  不是零费用。聚合溢出 `UsageOverflow:true`，保留可表达的已知小计，
+  不环绕/饱和，停止后续派发。单结果或保留正文超限仍保留经过验证的计数；
+  复制响应 v2 拒绝旧 v1。原 `MaxTotalTokens` 是收到响应后的停止阈值，
+  不是预先费用上限。
 - 复制请求≤1MiB、会话 id≤128 UTF-8 字节、单结果1KiB–1MiB、保留逻辑预算
   1KiB–64MiB（默认16MiB，每行至少计1KiB）。这不是实际堆内存测量；耗尽
   预算停止后续任务，无法保留的已完成结果显式失败而不重跑。

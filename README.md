@@ -138,7 +138,7 @@ Adapter `OpenAiClient implements Model` fields: `Transport`, `Url`, `ApiKey`
 
 Result classes:
 
-- `RunResult { Ok, Code, Text, FinishReason, Steps, Events, PromptTokens, CompletionTokens, TotalTokens, DurationMs }`
+- `RunResult { Ok, Code, Text, FinishReason, Steps, ModelAttempts, UsageComplete, UsageOverflow, Events, PromptTokens, CompletionTokens, TotalTokens, DurationMs }`
   — `Steps` counts logical model requests (retries do not add steps); token
   counters sum all attempts of the run; `DurationMs` is wall-clock duration.
 - `Event { Kind, Step, Name, CallId, Ok, Content, Code }` — `Kind` is `"model"`
@@ -153,8 +153,8 @@ Result classes:
   state; one-shot (further `Feed`/`Finish` after a terminal `Finish` fail).
   `Finish` maps `ai.CompletedToolCall` entries into OpenAI `tool_calls` JSON.
 - `ParallelTask { Agent, Input, SessionId }`, `ParallelConfig { MaxAgents, MaxWorkers, WaveTimeoutMs, MaxOutcomeBytes, MaxRetainedBytes, StopOnError, KeepEvents }`,
-  `AgentOutcome { Index, SessionId, Ok, Code, Text, FinishReason, Steps, PromptTokens, CompletionTokens, TotalTokens, DurationMs, Events }`,
-  `ParallelResult { Ok, Code, Total, Succeeded, Failed, Skipped, Steps, PromptTokens, CompletionTokens, TotalTokens, DurationMs, Outcomes }`.
+  `AgentOutcome { Index, SessionId, Ok, Code, Text, FinishReason, Steps, ModelAttempts, AttemptsComplete, UsageComplete, UsageOverflow, PromptTokens, CompletionTokens, TotalTokens, DurationMs, Events }`,
+  `ParallelResult { Ok, Code, Total, Succeeded, Failed, Skipped, Steps, ModelAttempts, AttemptsComplete, UsageComplete, UsageOverflow, PromptTokens, CompletionTokens, TotalTokens, DurationMs, Outcomes }`.
 
 ## Contracts and limits
 
@@ -242,6 +242,19 @@ Result classes:
   model retry policy remains in effect. Missing, malformed, wrong-index,
   oversized and cancelled outcomes are explicit failures; indices and result
   order are stable. An empty batch is a successful no-op.
+- Accounting is independent of retained result content. `Steps` is logical model
+  steps; `ModelAttempts` is actual `Model.Generate` invocations including
+  explicitly configured retry calls, NOT an HTTP wire-request or billing count.
+  `UsageComplete` means each attempted response supplied all three valid usage
+  fields; absent/malformed usage contributes only known fields and marks
+  incomplete. `AttemptsComplete:false` means a dispatched worker failed to
+  report exact attempts (missing/malformed/cancelled); reported counters are
+  known subtotals, never assumed zero spend. `UsageOverflow:true` preserves the
+  representable known subtotal without wrap/saturation and stops admission.
+  Oversized/retention-discarded content still carries its validated accounting
+  in the v2 copied response; version1 worker envelopes are refused. The existing
+  `MaxTotalTokens` threshold is checked after a provider response, not a
+  pre-admission spend cap.
 - Copied request ≤1MiB, session id ≤128 UTF-8 bytes, result 1KiB–1MiB, retained
   logical budget 1KiB–64MiB (default16MiB), includes minimum logical row charge
   1KiB plus conservatively estimated escaped content. The actual memory heap

@@ -51,12 +51,12 @@ fn RealParallelOverlapsAndOrdersTwoWaves(){
     const result=Adk.RunParallelBlocking(MakeTasks(4),launcher,Adk.DefaultConfig(),parallel);
     Assert(driver.Join());Assert(result.Ok);AssertEq(launcher.Calls,4);
     AssertEq(result.Succeeded,4);AssertEq(result.Failed,0);AssertEq(result.Skipped,0);
-    AssertEq(result.TotalTokens,20);AssertEq(result.Outcomes.Len(),4);
+    AssertEq(result.TotalTokens,20);AssertEq(result.ModelAttempts,4);Assert(result.AttemptsComplete);Assert(result.UsageComplete);Assert(!result.UsageOverflow);AssertEq(result.Outcomes.Len(),4);
     for i in 0..4{
       const row=result.Outcomes.Get(i);AssertEq(row.Index,i);AssertEq(row.SessionId,"agent-"+ToString(i));AssertEq(row.Text,"done");AssertEq(row.Events.Len(),1);
     }
 }
-fn WrongWorker(request:string,reply:Channel<string>){reply.Send(r#"{"version":1,"index":999999,"error":"OutcomeTooLarge"}"#);}
+fn WrongWorker(request:string,reply:Channel<string>){reply.Send(r#"{"version":2,"index":999999,"error":"OutcomeTooLarge"}"#);}
 fn MissingWorker(request:string,reply:Channel<string>){}
 fn BlockedWorker(request:string,reply:Channel<string>){Time.SleepMs(1000);}
 class FailureLauncher implements Adk.BlockingParallelLauncher {
@@ -73,7 +73,7 @@ fn ParallelFailureStopsAfterAdmittedWaveAndNoReplay(){
     const launcher=new FailureLauncher{Mode:0,Calls:0};
     const config=Adk.DefaultParallelConfig();config.MaxWorkers=2;config.StopOnError=true;
     const result=Adk.RunParallelBlocking(MakeTasks(5),launcher,Adk.DefaultConfig(),config);
-    Assert(!result.Ok);AssertEq(result.Code,"InvalidWorkerOutcome");AssertEq(result.Failed,2);AssertEq(result.Skipped,3);AssertEq(launcher.Calls,2);
+    Assert(!result.Ok);AssertEq(result.Code,"InvalidWorkerOutcome");AssertEq(result.Failed,2);AssertEq(result.Skipped,3);AssertEq(launcher.Calls,2);Assert(!result.AttemptsComplete);Assert(!result.UsageComplete);
     AssertEq(result.Outcomes.Get(0).Index,0);AssertEq(result.Outcomes.Get(1).Index,1);
 }
 @Test
@@ -81,11 +81,11 @@ fn ParallelMissingOutcomeAndCancellation(){
     const launcher=new FailureLauncher{Mode:1,Calls:0};
     const config=Adk.DefaultParallelConfig();config.MaxWorkers=1;config.WaveTimeoutMs=100;
     const result=Adk.RunParallelBlocking(MakeTasks(2),launcher,Adk.DefaultConfig(),config);
-    Assert(!result.Ok);AssertEq(result.Code,"MissingWorkerOutcome");AssertEq(result.Failed,2);AssertEq(launcher.Calls,2);
+    Assert(!result.Ok);AssertEq(result.Code,"MissingWorkerOutcome");AssertEq(result.Failed,2);AssertEq(launcher.Calls,2);Assert(!result.AttemptsComplete);Assert(!result.UsageComplete);
     const slow=new FailureLauncher{Mode:2,Calls:0};
     config.StopOnError=true;
     const stopped=Adk.RunParallelBlocking(MakeTasks(2),slow,Adk.DefaultConfig(),config);
-    Assert(!stopped.Ok);AssertEq(stopped.Code,"WorkerCancelled");AssertEq(stopped.Failed,1);AssertEq(stopped.Skipped,1);AssertEq(slow.Calls,1);
+    Assert(!stopped.Ok);AssertEq(stopped.Code,"WorkerCancelled");AssertEq(stopped.Failed,1);AssertEq(stopped.Skipped,1);AssertEq(slow.Calls,1);Assert(!stopped.AttemptsComplete);Assert(!stopped.UsageComplete);
 }
 @Test
 fn ParallelBoundsAndEmptyNoLaunch(){
@@ -104,7 +104,7 @@ fn ParallelBoundsAndEmptyNoLaunch(){
 
 class LongModel implements Adk.Model {
     fn Generate(bodyJson:string,sink:Adk.TextSink)->ai.ChatResponse {
-      return ai.ParseChatResponse(r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"},"finish_reason":"stop"}]}"#,65536);
+      return ai.ParseChatResponse(r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,65536);
     }
 }
 fn LongWorker(request:string,reply:Channel<string>){
@@ -122,8 +122,30 @@ fn ParallelOutcomeAndRetentionBudgetsFailClosed(){
     const p=Adk.DefaultParallelConfig();p.MaxWorkers=1;p.MaxOutcomeBytes=1024;
     const oversized=Adk.RunParallelBlocking(MakeTasks(1),launcher,Adk.DefaultConfig(),p);
     Assert(!oversized.Ok);AssertEq(oversized.Code,"OutcomeTooLarge");AssertEq(launcher.Calls,1);AssertEq(oversized.Outcomes.Get(0).Text,"");
+    AssertEq(oversized.Steps,1);AssertEq(oversized.ModelAttempts,1);Assert(oversized.AttemptsComplete);Assert(oversized.UsageComplete);AssertEq(oversized.PromptTokens,3);AssertEq(oversized.CompletionTokens,2);AssertEq(oversized.TotalTokens,5);AssertEq(oversized.Outcomes.Get(0).TotalTokens,5);
     p.MaxOutcomeBytes=1048576;p.MaxRetainedBytes=1024;p.KeepEvents=false;
     const retained=Adk.RunParallelBlocking(MakeTasks(4),launcher,Adk.DefaultConfig(),p);
     Assert(!retained.Ok);AssertEq(retained.Code,"OutcomeBudgetExceeded");AssertEq(retained.Skipped,3);
     AssertEq(retained.Outcomes.Get(0).SessionId,"agent-0");AssertEq(launcher.Calls,2);
+    AssertEq(retained.Steps,1);AssertEq(retained.ModelAttempts,1);Assert(retained.AttemptsComplete);Assert(retained.UsageComplete);AssertEq(retained.TotalTokens,5);AssertEq(retained.Outcomes.Get(0).TotalTokens,5);
+}
+
+fn SyntheticHugeAccount(request:string,reply:Channel<string>){
+ const index=Json.AsI64(Json.Get(Json.Parse(request),"index"));
+ const result=Json.Parse(r#"{"ok":true,"code":"","text":"","finishReason":"stop","steps":64,"modelAttempts":512,"usageComplete":true,"usageOverflow":false,"promptTokens":4600000000000000000,"completionTokens":0,"totalTokens":4600000000000000000,"durationMs":0,"events":[]}"#);
+ const envelope=Json.Object();Json.Put(envelope,"version",Json.FromI64(2));Json.Put(envelope,"index",Json.FromI64(index));Json.Put(envelope,"result",result);
+ reply.Send(Json.Stringify(envelope));
+}
+class HugeLauncher implements Adk.BlockingParallelLauncher{
+ Calls:int32;
+ fn Launch(token:CancellationToken,request:string,reply:Channel<string>)->Task{
+ self.Calls+=1;return Task.LaunchScopedWith(token,SyntheticHugeAccount,request,reply);}
+}
+@Test
+fn ParallelAggregateOverflowKeepsKnownSubtotal(){
+ const launcher=new HugeLauncher{Calls:0};const p=Adk.DefaultParallelConfig();p.MaxWorkers=1;
+ const r=Adk.RunParallelBlocking(MakeTasks(4),launcher,Adk.DefaultConfig(),p);
+ Assert(!r.Ok);AssertEq(r.Code,"AggregateOverflow");Assert(r.UsageOverflow);Assert(!r.UsageComplete);Assert(r.AttemptsComplete);
+ AssertEq(r.TotalTokens,9200000000000000000);AssertEq(r.PromptTokens,9200000000000000000);AssertEq(r.ModelAttempts,1536);AssertEq(r.Steps,192);
+ AssertEq(r.Skipped,1);AssertEq(launcher.Calls,3);AssertEq(r.Outcomes.Get(2).TotalTokens,4600000000000000000);
 }

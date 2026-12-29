@@ -86,3 +86,20 @@ resulting `adk-wang` ordinary program. No toolchain fallback or external C
 dependency. Do not invoke a provider, use a credential, or run one million
 jobs to interpret the batch cap; larger task lists need intentional result
 budgeting and queue/backpressure.
+
+## Accounting follow-up
+
+The v2 copied response preserves known model attempts, logical steps and token
+subtotals even when bounded output content or retained content is discarded.
+The v1 envelope is refused. Missing/invalid/cancelled worker outcomes explicitly
+mark attempts/usage incomplete; checked aggregate overflow keeps a representable
+known subtotal and stops admission, never wraps or silently becomes zero.
+ModelAttempts counts Generate calls, not guaranteed HTTP requests or charges.
+MaxTotalTokens is a post-response threshold, not pre-admission spend. Exact
+current stock compiler b0b70e53: affected blocking fixture6/6 each VM/WBC/native;
+known fake3/2/5 usage and one invocation retained despite both independent
+output budgets, synthetic overflow retains9.2e18 known subtotal and third
+exact row, stops before fourth. Direct retry/telemetry/sequential/serial
+positives5/5 VM; retry logical step1/Generate invocations2, usage subtotal17
+and incomplete first response. Prior benchmark above is historical source
+5770576, not rerun for accounting. No real provider or coroutine claims.
