@@ -1,0 +1,132 @@
+// Private design candidate: operation-level coordinator admission/terminal/
+// ordered publication ledger. No task launch or transport here. The actual
+// owner must supply a trusted non-reused root/queue identity and one terminal
+// notification for every admitted continuation, including failure/cancel.
+pub class OperationCompletionDraft {
+    Ok:bool; Code:string; Payload:string; Steps:int32;
+    ModelAttempts:int64; AttemptsComplete:bool;
+    WireAttempts:int64; WireComplete:bool;
+    Prompt:int64; Completion:int64; Total:int64; UsageComplete:bool; UsageOverflow:bool;
+}
+pub class OperationLeaseDraft {
+    private Owner:int64; private Index:int32; private Generation:int64; private Worker:int32; private Code:string;
+    pub fn Accepted()->bool{return self.Code=="";}
+    pub fn JobIndex()->int32{return self.Index;}
+    pub fn WorkerSlot()->int32{return self.Worker;}
+    pub fn GenerationId()->int64{return self.Generation;}
+    pub fn Status()->string{return self.Code;}
+}
+class OperationSlotDraft {
+    Index:int32; Generation:int64; Worker:int32; State:int32; ActiveCharge:int64; ResultCredit:int64; CancelIssued:bool;
+    Ok:bool; Code:string; Payload:string; Steps:int32;
+    ModelAttempts:int64; AttemptsComplete:bool; WireAttempts:int64; WireComplete:bool;
+    Prompt:int64; Completion:int64; Total:int64; UsageComplete:bool; UsageOverflow:bool;
+}
+pub class OperationPublicationDraft {
+    Available:bool; Index:int32; Ok:bool; Code:string; Payload:string; Steps:int32;
+    ModelAttempts:int64; AttemptsComplete:bool; WireAttempts:int64; WireComplete:bool;
+    Prompt:int64; Completion:int64; Total:int64; UsageComplete:bool; UsageOverflow:bool;
+}
+pub class OperationLedgerSnapshotDraft {
+    Total:int32; Next:int32; Published:int32; Active:int32; PeakActive:int32; BudgetSlots:int32;
+    ActiveCharge:int64; ReservedResultBytes:int64; Succeeded:int32; Failed:int32; Skipped:int32;
+    Steps:int64; ModelAttempts:int64; AttemptsComplete:bool; WireAttempts:int64; WireComplete:bool;
+    Prompt:int64; Completion:int64; TotalTokens:int64; UsageComplete:bool; UsageOverflow:bool;
+    Stopped:bool; StopCode:string; CancelRequested:bool; Finished:bool;
+}
+fn EmptyOperationSlotDraft()->OperationSlotDraft {
+    return new OperationSlotDraft{Index:-1,Generation:0,Worker:-1,State:0,ActiveCharge:0,ResultCredit:0,CancelIssued:false,Ok:false,Code:"",Payload:"",Steps:0,ModelAttempts:0,AttemptsComplete:false,WireAttempts:0,WireComplete:false,Prompt:0,Completion:0,Total:0,UsageComplete:false,UsageOverflow:false};
+}
+fn EmptyOperationPublicationDraft()->OperationPublicationDraft{
+    return new OperationPublicationDraft{Available:false,Index:-1,Ok:false,Code:"",Payload:"",Steps:0,ModelAttempts:0,AttemptsComplete:false,WireAttempts:0,WireComplete:false,Prompt:0,Completion:0,Total:0,UsageComplete:false,UsageOverflow:false};
+}
+fn InvalidOperationCompletionDraft()->OperationCompletionDraft{
+    return new OperationCompletionDraft{Ok:false,Code:"InvalidTerminal",Payload:"",Steps:0,ModelAttempts:0,AttemptsComplete:false,WireAttempts:0,WireComplete:false,Prompt:0,Completion:0,Total:0,UsageComplete:false,UsageOverflow:false};
+}
+fn OperationCompletionValidDraft(value:OperationCompletionDraft)->bool{
+    return value.Code.AsBytes().Len()<=128&&(value.Ok==(value.Code==""))&&value.Steps>=0&&value.Steps<=64&&value.ModelAttempts>=0&&value.ModelAttempts<=512&&value.WireAttempts>=0&&value.WireAttempts<=512&&value.Prompt>=0&&value.Completion>=0&&value.Total>=0&&(!value.UsageOverflow||!value.UsageComplete);
+}
+pub class OperationLedgerDraft {
+    private Owner:int64;private Total:int32;private MaxActive:int32;private MaxReorder:int32;private Valid:bool;
+    private ActiveBudget:int64;private OrderedBudget:int64;private StopOnError:bool;private CancelOnError:bool;
+    private Next:int32;private Cursor:int32;private Active:int32;private Peak:int32;
+    private ActiveCharge:int64;private ReservedResult:int64;private Succeeded:int32;private Failed:int32;
+    private Steps:int64;private Usage:UsageAggregate;private WireAttempts:int64;private WireComplete:bool;
+    private Stopped:bool;private StopCode:string;private CancelRequested:bool;
+    private Slots:List<OperationSlotDraft>;private FreeWorkers:List<int32>;
+    fn Refused(code:string)->OperationLeaseDraft{return new OperationLeaseDraft{Owner:self.Owner,Index:-1,Generation:0,Worker:-1,Code:code};}
+    pub fn IsValid()->bool{return self.Valid;}
+    pub fn TryAdmit(activeCharge:int64,resultCredit:int64)->OperationLeaseDraft{
+        if(!self.Valid){return self.Refused("InvalidLimits");}
+        if(activeCharge<1||resultCredit<256){return self.Refused("InvalidCredit");}
+        if(activeCharge>self.ActiveBudget){return self.Refused("JobExceedsActiveBudget");}
+        if(resultCredit>self.OrderedBudget){return self.Refused("JobExceedsOrderedBudget");}
+        if(self.Stopped){return self.Refused("Stopped");}
+        if(self.Next==self.Total){return self.Refused("InputExhausted");}
+        if(self.Active==self.MaxActive){return self.Refused("ConcurrencyLimit");}
+        if(self.Next-self.Cursor==self.MaxReorder){return self.Refused("OrderBackpressure");}
+        if(activeCharge>self.ActiveBudget-self.ActiveCharge){return self.Refused("ActiveByteBackpressure");}
+        if(resultCredit>self.OrderedBudget-self.ReservedResult){return self.Refused("OrderedByteBackpressure");}
+        const index=self.Next;const position=index%self.MaxReorder;const slot=self.Slots.Get(position);
+        AssertEq(slot.State,0);Assert(self.FreeWorkers.Len()>0);const worker=self.FreeWorkers.Pop();slot.Worker=worker;slot.Index=index;slot.Generation=(index as int64)+1;slot.State=1;slot.ActiveCharge=activeCharge;slot.ResultCredit=resultCredit;slot.CancelIssued=false;
+        self.Next+=1;self.Active+=1;self.ActiveCharge+=activeCharge;self.ReservedResult+=resultCredit;
+        if(self.Active>self.Peak){self.Peak=self.Active;}
+        return new OperationLeaseDraft{Owner:self.Owner,Index:index,Generation:slot.Generation,Worker:worker,Code:""};
+    }
+    fn Stop(code:string,cancel:bool){
+        if(!self.Stopped){self.Stopped=true;self.StopCode=code;}
+        if(cancel){self.CancelRequested=true;}
+    }
+    pub fn RequestCancel(){self.Stop("Cancelled",true);}
+    pub fn Complete(lease:OperationLeaseDraft,value:OperationCompletionDraft)->bool{
+        if(!lease.Accepted()||lease.Owner!=self.Owner||lease.Index<self.Cursor||lease.Index>=self.Next){return false;}
+        const position=lease.Index%self.MaxReorder;const slot=self.Slots.Get(position);
+        if(slot.State!=1||slot.Index!=lease.Index||slot.Generation!=lease.Generation||slot.Worker!=lease.Worker){return false;}
+        var row=value;if(!OperationCompletionValidDraft(row)){row=InvalidOperationCompletionDraft();}
+        // Account actual known work before any output retention/discard.
+        const accounted=self.Usage.Add(row.ModelAttempts,row.AttemptsComplete,row.Prompt,row.Completion,row.Total,row.UsageComplete,row.UsageOverflow);
+        self.WireAttempts+=row.WireAttempts;if(!row.WireComplete){self.WireComplete=false;}
+        self.Steps+=row.Steps;
+        var ok=row.Ok;var code=row.Code;var payload=row.Payload;
+        // Logical credit, not actual RSS. Only fixed terminal metadata and
+        // explicit copied result payload; provider state has its own budget.
+        var charge:int64=256+(payload.AsBytes().Len() as int64); // bounded code<=128 is included in fixed metadata
+        if(charge>slot.ResultCredit){ok=false;code="OutcomeBudgetExceeded";payload="";charge=256;self.Stop(code,self.CancelOnError);}
+        if(!accounted){ok=false;code="AggregateOverflow";payload="";charge=256;self.Stop(code,self.CancelOnError);}
+        if(!ok&&self.StopOnError){self.Stop(code,self.CancelOnError);}
+        if(ok){self.Succeeded+=1;}else{self.Failed+=1;}
+        self.FreeWorkers.Push(slot.Worker);slot.Worker=-1;self.Active-=1;self.ActiveCharge-=slot.ActiveCharge;self.ReservedResult-=slot.ResultCredit-charge;
+        slot.State=2;slot.ActiveCharge=0;slot.ResultCredit=charge;slot.Ok=ok;slot.Code=code;slot.Payload=payload;slot.Steps=row.Steps;
+        slot.ModelAttempts=row.ModelAttempts;slot.AttemptsComplete=row.AttemptsComplete;slot.WireAttempts=row.WireAttempts;slot.WireComplete=row.WireComplete;
+        slot.Prompt=row.Prompt;slot.Completion=row.Completion;slot.Total=row.Total;slot.UsageComplete=row.UsageComplete;slot.UsageOverflow=row.UsageOverflow;
+        return true;
+    }
+    pub fn TakeOrdered()->OperationPublicationDraft{
+        if(self.Cursor==self.Next){return EmptyOperationPublicationDraft();}
+        const position=self.Cursor%self.MaxReorder;const slot=self.Slots.Get(position);
+        if(slot.Index!=self.Cursor||slot.State!=2){return EmptyOperationPublicationDraft();}
+        const row=new OperationPublicationDraft{Available:true,Index:slot.Index,Ok:slot.Ok,Code:slot.Code,Payload:slot.Payload,Steps:slot.Steps,ModelAttempts:slot.ModelAttempts,AttemptsComplete:slot.AttemptsComplete,WireAttempts:slot.WireAttempts,WireComplete:slot.WireComplete,Prompt:slot.Prompt,Completion:slot.Completion,Total:slot.Total,UsageComplete:slot.UsageComplete,UsageOverflow:slot.UsageOverflow};
+        self.ReservedResult-=slot.ResultCredit;self.Cursor+=1;
+        // Replace one ring entry only; no indexed list of Total jobs.
+        slot.State=0;slot.Index=-1;slot.Generation=0;slot.ResultCredit=0;slot.Code="";slot.Payload="";return row;
+    }
+    pub fn TakeCancelTargets()->List<OperationLeaseDraft>{
+        const leases:List<OperationLeaseDraft> = List.New();if(!self.CancelRequested){return leases;}
+        for slot in self.Slots{if(slot.State==1&&!slot.CancelIssued){slot.CancelIssued=true;leases.Push(new OperationLeaseDraft{Owner:self.Owner,Index:slot.Index,Generation:slot.Generation,Worker:slot.Worker,Code:""});}}
+        return leases;
+    }
+    pub fn Snapshot()->OperationLedgerSnapshotDraft{
+        const finished=self.Active==0&&self.Cursor==self.Next&&(self.Stopped||self.Next==self.Total);
+        var skipped:int32=0;if(finished){skipped=self.Total-self.Next;}
+        return new OperationLedgerSnapshotDraft{Total:self.Total,Next:self.Next,Published:self.Cursor,Active:self.Active,PeakActive:self.Peak,BudgetSlots:self.Slots.Len(),ActiveCharge:self.ActiveCharge,ReservedResultBytes:self.ReservedResult,Succeeded:self.Succeeded,Failed:self.Failed,Skipped:skipped,Steps:self.Steps,ModelAttempts:self.Usage.Attempts,AttemptsComplete:self.Usage.AttemptsComplete,WireAttempts:self.WireAttempts,WireComplete:self.WireComplete,Prompt:self.Usage.Prompt,Completion:self.Usage.Completion,TotalTokens:self.Usage.Total,UsageComplete:self.Usage.Complete,UsageOverflow:self.Usage.Overflow,Stopped:self.Stopped,StopCode:self.StopCode,CancelRequested:self.CancelRequested,Finished:finished};
+    }
+}
+// The explicit 256 ceiling is today's verified WBC resumable-task admission,
+// not a new arbitrary language limit. Root must reserve capacity for other live
+// continuations; MaxReorder bounds retained completed results and can be lower.
+pub fn NewOperationLedgerDraft(owner:int64,total:int32,maxActive:int32,maxReorder:int32,activeBudget:int64,orderedBudget:int64,stopOnError:bool,cancelOnError:bool)->OperationLedgerDraft{
+    const valid=owner>0&&total>=0&&total<=1000000&&maxActive>=1&&maxActive<=256&&maxReorder>=maxActive&&maxReorder<=512&&activeBudget>=1&&orderedBudget>=256;
+    const slots:List<OperationSlotDraft> = List.New();const workers:List<int32> = List.New();if(valid){for i in 0..maxReorder{slots.Push(EmptyOperationSlotDraft());}for i in 0..maxActive{workers.Push(i);}}
+    var code="";var logicalTotal:int32=0;if(!valid){code="InvalidLimits";}else{logicalTotal=total;}
+    return new OperationLedgerDraft{Valid:valid,Owner:owner,Total:logicalTotal,MaxActive:maxActive,MaxReorder:maxReorder,ActiveBudget:activeBudget,OrderedBudget:orderedBudget,StopOnError:stopOnError,CancelOnError:cancelOnError,Next:0,Cursor:0,Active:0,Peak:0,ActiveCharge:0,ReservedResult:0,Succeeded:0,Failed:0,Steps:0,Usage:NewUsageAggregate(),WireAttempts:0,WireComplete:true,Stopped:!valid,StopCode:code,CancelRequested:false,Slots:slots,FreeWorkers:workers};
+}

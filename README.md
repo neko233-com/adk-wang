@@ -306,3 +306,5 @@ MIT license.
 [Scoped WBC coroutine transport probes](integration/coroutine-probes/README.md) independently verify real ready-driven refill, parked retry/cancel/no replay and held split binary frames; they do not expose an ADK coroutine-first API yet.
 
 [Installed coroutine one-turn composition / 已安装单轮协程组合](integration/coroutine-probes/installed-consumer/README.md): actual strict WBC 8/32 concurrent in-flight, continuous refill and canonical HTTP/AI/session parsing; not full coroutine-first ADK API, TLS or production.
+
+[Completion-owner coroutine integration / 终态完成队列实测](integration/coroutine-probes/completion-owner/README.md): six actual strict WBC modes including 8/32 continuous refill, worker panic without payload and StopOnError cancel/drain; scoped fixture only.

@@ -61,3 +61,5 @@ WANG_GATE_COMPILER=/path/to/wang WANG_GATE_EXPECTED_SHA=29e23fafa98e85de4dddd9f8
 Retry modes: retry, cancel, unknown. Held bytes modes: good, mixed. Omit mode
 to exercise the small relevant cohort. No GitHub Actions, no million-task
 loads, no production performance or native/source VM parity claim.
+
+[Allocation-free int64 terminal owner + fixed operation ledger](completion-owner/README.md): exact corrected compiler actual six downstream synthetic model modes including missing-payload panic and observed StopOnError cancellation/drain; no production RunParallel or secure provider claim.

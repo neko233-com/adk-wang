@@ -263,3 +263,5 @@ MIT 协议。
 [限定 WBC 协程传输实测](integration/coroutine-probes/README.md) 独立验证就绪驱动补位、挂起重试/取消/不重放、持有拆分二进制帧；暂未开放 ADK 协程优先接口。
 
 [Installed coroutine one-turn composition / 已安装单轮协程组合](integration/coroutine-probes/installed-consumer/README.md): actual strict WBC 8/32 concurrent in-flight, continuous refill and canonical HTTP/AI/session parsing; not full coroutine-first ADK API, TLS or production.
+
+[Completion-owner coroutine integration / 终态完成队列实测](integration/coroutine-probes/completion-owner/README.md): six actual strict WBC modes including 8/32 continuous refill, worker panic without payload and StopOnError cancel/drain; scoped fixture only.

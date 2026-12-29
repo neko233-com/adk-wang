@@ -1,0 +1,22 @@
+version = 3
+
+[[packages]]
+name = "adk"
+git = "https://github.com/neko233-com/adk-wang"
+selector = "branch"
+tag = "main"
+commit = "ab241bfba28527ad8e6024661f7d3c4d0d8e3768"
+
+[[packages]]
+name = "ai"
+git = "https://github.com/neko233-com/wang-ai"
+selector = "branch"
+tag = "main"
+commit = "8f399788638d2e9a82cd90e50114d86f3473a4e4"
+
+[[packages]]
+name = "http"
+git = "https://github.com/neko233-com/wang-http"
+selector = "branch"
+tag = "main"
+commit = "90d44885016b7192e294e630d5f50eeb5d052405"
