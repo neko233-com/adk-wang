@@ -1,0 +1,123 @@
+import "../src/Lib.wang" as Adk;
+
+const SESS_GOOD_PARAMS = r#"{"type":"object","properties":{"id":{"type":"string"}}}"#;
+
+@Test
+fn CreateToolSpecAndBuildSchemas() {
+    const specs: List<Adk.ToolSpec> = List.New();
+    specs.Push(Adk.NewToolSpec("GetQuest", "Read quest", SESS_GOOD_PARAMS));
+    specs.Push(Adk.NewToolSpec("ping", "", r#"{"type":"object","properties":{}}"#));
+    const built = Adk.BuildSchemas(specs);
+    Assert(built.Ok);
+    AssertEq(built.Code, "");
+    const tools = Json.Parse(built.Json);
+    AssertEq(Json.Len(tools), 2);
+    AssertEq(Json.AsString(Json.Get(tools, "[0].type")), "function");
+    AssertEq(Json.AsString(Json.Get(tools, "[0].function.name")), "GetQuest");
+    AssertEq(Json.AsString(Json.Get(tools, "[0].function.description")), "Read quest");
+    AssertEq(Json.AsString(Json.Get(tools, "[0].function.parameters.properties.id.type")), "string");
+    AssertEq(Json.AsString(Json.Get(tools, "[1].function.name")), "ping");
+}
+
+@Test
+fn EmptySpecListBuildsEmptyArray() {
+    const specs: List<Adk.ToolSpec> = List.New();
+    const built = Adk.BuildSchemas(specs);
+    Assert(built.Ok);
+    AssertEq(built.Json, "[]");
+}
+
+@Test
+fn RejectsBadNamesDuplicatesAndBadSchema() {
+    const names: List<Adk.ToolSpec> = List.New();
+    names.Push(Adk.NewToolSpec("bad name", "", r#"{}"#));
+    AssertEq(Adk.BuildSchemas(names).Code, "InvalidToolName");
+    const dotted: List<Adk.ToolSpec> = List.New();
+    dotted.Push(Adk.NewToolSpec("a.b", "", r#"{}"#));
+    AssertEq(Adk.BuildSchemas(dotted).Code, "InvalidToolName");
+    const emptyName: List<Adk.ToolSpec> = List.New();
+    emptyName.Push(Adk.NewToolSpec("", "", r#"{}"#));
+    AssertEq(Adk.BuildSchemas(emptyName).Code, "InvalidToolName");
+    const dup: List<Adk.ToolSpec> = List.New();
+    dup.Push(Adk.NewToolSpec("add", "", r#"{}"#));
+    dup.Push(Adk.NewToolSpec("add", "again", r#"{}"#));
+    AssertEq(Adk.BuildSchemas(dup).Code, "DuplicateToolName");
+    const arrayParams: List<Adk.ToolSpec> = List.New();
+    arrayParams.Push(Adk.NewToolSpec("add", "", "[1]"));
+    AssertEq(Adk.BuildSchemas(arrayParams).Code, "InvalidParameters");
+    const brokenParams: List<Adk.ToolSpec> = List.New();
+    brokenParams.Push(Adk.NewToolSpec("add", "", r#"{"#));
+    AssertEq(Adk.BuildSchemas(brokenParams).Code, "InvalidParameters");
+    AssertEq(Adk.BuildSchemas(brokenParams).Json, "");
+}
+
+@Test
+fn RejectsMoreThanSixtyFourTools() {
+    const many: List<Adk.ToolSpec> = List.New();
+    for i in 0..65 {
+        many.Push(Adk.NewToolSpec("t" + ToString(i), "", r#"{}"#));
+    }
+    AssertEq(Adk.BuildSchemas(many).Code, "TooManyTools");
+    const max: List<Adk.ToolSpec> = List.New();
+    for i in 0..64 {
+        max.Push(Adk.NewToolSpec("t" + ToString(i), "", r#"{}"#));
+    }
+    Assert(Adk.BuildSchemas(max).Ok);
+}
+
+@Test
+fn SessionMessagesAndState() {
+    const session = Adk.NewSession("chat-1");
+    AssertEq(session.Messages.Len(), 0);
+    Assert(session.AddMessage("user", "hello"));
+    Assert(session.AddMessage("assistant", "hi"));
+    Assert(!session.AddMessage("tool", "x"));
+    Assert(!session.AddMessage("user", ""));
+    AssertEq(session.Messages.Len(), 2);
+    Assert(Adk.SetState(session, "count", "3"));
+    Assert(Adk.SetState(session, "flag", "true"));
+    Assert(Adk.SetState(session, "obj", r#"{"a":1}"#));
+    Assert(!Adk.SetState(session, "bad", r#"{"#));
+    Assert(!Adk.SetState(session, "", "1"));
+    AssertEq(Adk.GetState(session, "count"), "3");
+    AssertEq(Adk.GetState(session, "flag"), "true");
+    AssertEq(Adk.GetState(session, "obj"), r#"{"a":1}"#);
+    AssertEq(Adk.GetState(session, "missing"), "");
+    AssertEq(Adk.GetState(session, ""), "");
+}
+
+@Test
+fn SessionSaveAndLoadRoundTrip() {
+    const session = Adk.NewSession("chat-2");
+    Assert(session.AddMessage("user", "你好"));
+    Assert(session.AddAssistantCalls("checking", Json.Parse(r#"[{"id":"call_1","type":"function","function":{"name":"add","arguments":"{}"}}]"#)));
+    Assert(session.AddToolResult("call_1", "3"));
+    Assert(session.AddMessage("assistant", "done"));
+    Assert(Adk.SetState(session, "turns", "2"));
+    const saved = Adk.SaveSession(session);
+    const loaded = Adk.LoadSession(saved);
+    Assert(loaded.Ok);
+    AssertEq(loaded.Code, "");
+    AssertEq(loaded.Session.Id, "chat-2");
+    AssertEq(loaded.Session.Messages.Len(), 4);
+    AssertEq(Json.AsString(Json.Get(loaded.Session.Messages, "[0].content")), "你好");
+    AssertEq(Json.AsString(Json.Get(loaded.Session.Messages, "[2].role")), "tool");
+    AssertEq(Adk.GetState(loaded.Session, "turns"), "2");
+    const again = Adk.SaveSession(loaded.Session);
+    AssertEq(again, saved);
+}
+
+@Test
+fn SessionRejectsInvalidDocuments() {
+    AssertEq(Adk.LoadSession("").Code, "InvalidSessionJson");
+    AssertEq(Adk.LoadSession(r#"{"#).Code, "InvalidSessionJson");
+    AssertEq(Adk.LoadSession("[]").Code, "InvalidSession");
+    AssertEq(Adk.LoadSession(r#"{"id":1,"messages":[],"state":{}}"#).Code, "InvalidSessionId");
+    AssertEq(Adk.LoadSession(r#"{"id":"x","messages":{},"state":{}}"#).Code, "InvalidSessionMessages");
+    AssertEq(Adk.LoadSession(r#"{"id":"x","messages":[],"state":[]}"#).Code, "InvalidSessionState");
+    AssertEq(Adk.LoadSession(r#"{"id":"x","messages":[{"role":"tool","tool_call_id":"nope","content":"x"}],"state":{}}"#).Code, "InvalidSessionMessages");
+    AssertEq(Adk.LoadSession(r#"{"id":"x","messages":[{"role":"alien","content":"x"}],"state":{}}"#).Code, "InvalidSessionMessages");
+    const empty = Adk.LoadSession(r#"{"id":"x","messages":[],"state":{}}"#);
+    Assert(empty.Ok);
+    AssertEq(empty.Session.Messages.Len(), 0);
+}

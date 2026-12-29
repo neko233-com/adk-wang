@@ -1,0 +1,36 @@
+import "../src/Lib.wang" as Adk;
+import ai;
+
+class ScriptModel implements Adk.Model {
+    Step: int32;
+    fn Generate(bodyJson: string, sink: Adk.TextSink) -> ai.ChatResponse {
+        if (self.Step == 0) {
+            self.Step = 1;
+            return ai.ParseChatResponse(r#"{"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"add","arguments":"{\"a\":2,\"b\":3}"}}]},"finish_reason":"tool_calls"}]}"#, 65536);
+        }
+        return ai.ParseChatResponse(r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"2 + 3 = 5"},"finish_reason":"stop"}]}"#, 65536);
+    }
+}
+class AddToolset implements Adk.Toolset {
+    fn Schemas() -> string {
+        const specs: List<Adk.ToolSpec> = List.New();
+        specs.Push(Adk.NewToolSpec("add", "Add integers a and b", r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"]}"#));
+        return Adk.BuildSchemas(specs).Json;
+    }
+    fn Call(name: string, argumentsJson: string) -> Adk.ToolResult {
+        if (name == "add") {
+            const args = Json.Parse(argumentsJson);
+            const sum = Json.AsI64(Json.Get(args, "a")) + Json.AsI64(Json.Get(args, "b"));
+            return new Adk.ToolResult { Ok: true, Content: ToString(sum), Error: "" };
+        }
+        return new Adk.ToolResult { Ok: false, Content: "", Error: "UnknownTool" };
+    }
+}
+fn main() {
+    const agent = Adk.NewAgent("assistant", "provider/model", "Use tools when arithmetic is needed.");
+    const session = Adk.NewSession("demo");
+    const model = new ScriptModel { Step: 0 };
+    const result = Adk.Run(agent, model, new AddToolset {}, session, "What is 2 + 3?", Adk.DefaultConfig());
+    Assert(result.Ok);
+    Io.Println(result.Text);
+}

@@ -1,0 +1,507 @@
+// adk-wang — bounded, transport-agnostic agent development kit for Wang.
+// Layered on wang-ai for Chat Completions framing, response validation and tool-call checks.
+// No network I/O, credentials or logging: callers supply a Model and a Toolset.
+import ai;
+import jsonwire;
+import utf8;
+
+pub class ToolResult {
+    Ok: bool;
+    Content: string;
+    Error: string;
+}
+
+pub class ToolSpec {
+    Name: string;
+    Description: string;
+    Parameters: string;
+}
+
+pub class Schemas {
+    Ok: bool;
+    Code: string;
+    Json: string;
+}
+
+pub interface Toolset {
+    fn Schemas() -> string;
+    fn Call(name: string, argumentsJson: string) -> ToolResult;
+}
+
+pub interface TextSink {
+    fn OnDelta(text: string);
+}
+
+pub interface Model {
+    fn Generate(bodyJson: string, sink: TextSink) -> ai.ChatResponse;
+}
+
+pub class NoSink implements TextSink {
+    fn OnDelta(text: string) {}
+}
+
+pub class Session {
+    Id: string;
+    Messages: json;
+    State: json;
+
+    fn AddMessage(role: string, content: string) -> bool {
+        if (!ValidRole(role) || content == "") { return false; }
+        const m = Json.Object();
+        Json.Put(m, "role", Json.FromString(role));
+        Json.Put(m, "content", Json.FromString(content));
+        Json.Push(self.Messages, m);
+        return true;
+    }
+
+    fn AddAssistantCalls(content: string, toolCalls: json) -> bool {
+        if (Json.Type(toolCalls) != "array") { return false; }
+        const m = Json.Object();
+        Json.Put(m, "role", Json.FromString("assistant"));
+        if (content == "") { Json.Put(m, "content", Json.Null()); } else { Json.Put(m, "content", Json.FromString(content)); }
+        Json.Put(m, "tool_calls", toolCalls);
+        Json.Push(self.Messages, m);
+        return true;
+    }
+
+    fn AddToolResult(callId: string, content: string) -> bool {
+        if (callId == "") { return false; }
+        const m = Json.Object();
+        Json.Put(m, "role", Json.FromString("tool"));
+        Json.Put(m, "tool_call_id", Json.FromString(callId));
+        Json.Put(m, "content", Json.FromString(content));
+        Json.Push(self.Messages, m);
+        return true;
+    }
+}
+
+pub class SessionResult {
+    Ok: bool;
+    Code: string;
+    Session: Session;
+}
+
+pub class Agent {
+    Name: string;
+    Model: string;
+    Instruction: string;
+    MaxSteps: int32;
+}
+
+pub class RunConfig {
+    MaxSteps: int32;
+    MaxCompletionTokens: int32;
+    MaxRequestBytes: int32;
+    MaxResponseBytes: int32;
+    MaxArgumentBytes: int32;
+    MaxToolOutputBytes: int32;
+}
+
+pub class Event {
+    Kind: string;
+    Step: int32;
+    Name: string;
+    CallId: string;
+    Ok: bool;
+    Content: string;
+    Code: string;
+}
+
+pub class RunResult {
+    Ok: bool;
+    Code: string;
+    Text: string;
+    Steps: int32;
+    Events: List<Event>;
+    PromptTokens: int64;
+    CompletionTokens: int64;
+    TotalTokens: int64;
+}
+
+class Trace {
+    Events: List<Event>;
+    PromptTokens: int64;
+    CompletionTokens: int64;
+    TotalTokens: int64;
+    Steps: int32;
+
+    fn Record(kind: string, step: int32, name: string, callId: string, ok: bool, content: string, code: string) {
+        self.Events.Push(new Event { Kind: kind, Step: step, Name: name, CallId: callId, Ok: ok, Content: content, Code: code });
+    }
+
+    fn AddUsage(usage: json) {
+        if (Json.Type(usage) != "object") { return; }
+        self.PromptTokens += TokenInt(usage, "prompt_tokens");
+        self.CompletionTokens += TokenInt(usage, "completion_tokens");
+        self.TotalTokens += TokenInt(usage, "total_tokens");
+    }
+}
+
+fn ValidRole(role: string) -> bool {
+    return role == "system" || role == "developer" || role == "user" || role == "assistant";
+}
+
+fn SafeNumber(data: bytes, start: int32, end: int32) -> bool {
+    var decimal = false;
+    var i = start;
+    while (i < end) {
+        if (data[i] == 69 || data[i] == 101) { return false; }
+        if (data[i] == 46) { decimal = true; }
+        i += 1;
+    }
+    if (decimal) { return end - start <= 32; }
+    return jsonwire.read_i64_window(data, start, end - start).ok;
+}
+
+fn CheckTokens(scan: jsonwire.Scan) -> bool {
+    if (!scan.ok) { return false; }
+    const scopes: List<int32> = List.New();
+    const keys: Set<string> = Set.New();
+    var next: int32 = 0;
+    var i: int32 = 0;
+    while (i < scan.tokens.Len()) {
+        const token = scan.tokens.Get(i);
+        if (token.kind == "object_start" || token.kind == "array_start") {
+            next += 1;
+            scopes.Add(next);
+        } else if (token.kind == "object_end" || token.kind == "array_end") {
+            scopes.Pop();
+        } else if (token.kind == "key") {
+            if (token.end - token.start > 4096) { return false; }
+            const decoded = jsonwire.decode_string_window(scan.data, token.start, token.end - token.start, 4096, 4096);
+            if (!decoded.ok || scopes.Len() == 0) { return false; }
+            const scoped = ToString(scopes.Get(scopes.Len() - 1)) + ":" + decoded.data.AsString();
+            if (keys.Has(scoped)) { return false; }
+            keys.Add(scoped);
+        } else if (token.kind == "number") {
+            if (!SafeNumber(scan.data, token.start, token.end)) { return false; }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn ValidJson(text: string, bound: int32) -> bool {
+    if (bound < 1 || bound > 1048576) { return false; }
+    const raw = text.AsBytes();
+    if (raw.Len() < 1 || raw.Len() > bound || !utf8.valid(raw)) { return false; }
+    return CheckTokens(jsonwire.scan_window(raw, 0, raw.Len(), bound, 48, 100000));
+}
+
+fn ValidName(value: string, maxBytes: int32) -> bool {
+    const data = value.AsBytes();
+    if (data.Len() < 1 || data.Len() > maxBytes) { return false; }
+    var i: int32 = 0;
+    while (i < data.Len()) {
+        const c = data[i];
+        if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn TokenInt(usage: json, key: string) -> int64 {
+    const v = Json.Get(usage, key);
+    if (Json.Type(v) != "int") { return 0; }
+    const n = Json.AsI64(v);
+    if (n < 0 || n > 9007199254740991) { return 0; }
+    return n;
+}
+
+fn FailSchemas(code: string) -> Schemas {
+    return new Schemas { Ok: false, Code: code, Json: "" };
+}
+
+// @api Validate tool specs and render a bounded Chat Completions tools array. | 校验工具声明并生成有界的 Chat Completions tools 数组。
+pub fn BuildSchemas(specs: List<ToolSpec>) -> Schemas {
+    if (specs.Len() > 64) { return FailSchemas("TooManyTools"); }
+    const arr = Json.Array();
+    const names: Set<string> = Set.New();
+    var i: int32 = 0;
+    while (i < specs.Len()) {
+        const spec = specs.Get(i);
+        if (!ValidName(spec.Name, 64)) { return FailSchemas("InvalidToolName"); }
+        if (names.Has(spec.Name)) { return FailSchemas("DuplicateToolName"); }
+        names.Add(spec.Name);
+        if (spec.Description.AsBytes().Len() > 4096) { return FailSchemas("DescriptionTooLong"); }
+        if (!ValidJson(spec.Parameters, 65536)) { return FailSchemas("InvalidParameters"); }
+        const params = Json.Parse(spec.Parameters);
+        if (Json.Type(params) != "object") { return FailSchemas("InvalidParameters"); }
+        const fnObj = Json.Object();
+        Json.Put(fnObj, "name", Json.FromString(spec.Name));
+        if (spec.Description != "") { Json.Put(fnObj, "description", Json.FromString(spec.Description)); }
+        Json.Put(fnObj, "parameters", params);
+        const tool = Json.Object();
+        Json.Put(tool, "type", Json.FromString("function"));
+        Json.Put(tool, "function", fnObj);
+        Json.Push(arr, tool);
+        i += 1;
+    }
+    const text = Json.Stringify(arr);
+    if (text.AsBytes().Len() > 1048576) { return FailSchemas("SchemasBudget"); }
+    return new Schemas { Ok: true, Code: "", Json: text };
+}
+
+// @api Create a tool declaration with name, description and JSON schema object text. | 创建包含名称、描述与 JSON Schema 对象文本的工具声明。
+pub fn NewToolSpec(name: string, description: string, parametersJson: string) -> ToolSpec {
+    return new ToolSpec { Name: name, Description: description, Parameters: parametersJson };
+}
+
+// @api Create an empty session with JSON array messages and JSON object state. | 创建包含 JSON 数组消息和 JSON 对象状态的空会话。
+pub fn NewSession(id: string) -> Session {
+    return new Session { Id: id, Messages: Json.Array(), State: Json.Object() };
+}
+
+// @api Store one bounded JSON value in session state by literal key. | 按字面量键在会话状态中保存一个有界 JSON 值。
+pub fn SetState(session: Session, key: string, valueJson: string) -> bool {
+    if (key == "" || !ValidJson(valueJson, 65536)) { return false; }
+    Json.Put(session.State, key, Json.Parse(valueJson));
+    return true;
+}
+
+// @api Read a session state value as JSON text; empty string when missing. | 以 JSON 文本读取会话状态值，缺失时返回空字符串。
+pub fn GetState(session: Session, key: string) -> string {
+    if (key == "" || !Json.Has(session.State, key)) { return ""; }
+    return Json.Stringify(Json.Get(session.State, key));
+}
+
+// @api Serialize a session to JSON text without logging messages or state. | 将会话序列化为 JSON 文本，不记录消息或状态。
+pub fn SaveSession(session: Session) -> string {
+    const o = Json.Object();
+    Json.Put(o, "id", Json.FromString(session.Id));
+    Json.Put(o, "messages", session.Messages);
+    Json.Put(o, "state", session.State);
+    return Json.Stringify(o);
+}
+
+fn SessionFail(code: string) -> SessionResult {
+    return new SessionResult { Ok: false, Code: code, Session: NewSession("") };
+}
+
+fn MessagesValid(messages: json) -> bool {
+    if (Json.Type(messages) != "array") { return false; }
+    if (Json.Len(messages) == 0) { return true; }
+    if (Json.Len(messages) > 256) { return false; }
+    const probe = ai.BuildChat("model", Json.Stringify(messages), "[]", false, 16, 1048576);
+    return probe.Ok;
+}
+
+// @api Parse and validate a serialized session built by SaveSession. | 解析并校验由 SaveSession 序列化的会话。
+pub fn LoadSession(text: string) -> SessionResult {
+    if (!ValidJson(text, 1048576)) { return SessionFail("InvalidSessionJson"); }
+    const root = Json.Parse(text);
+    if (Json.Type(root) != "object") { return SessionFail("InvalidSession"); }
+    const idVal = Json.Get(root, "id");
+    const messages = Json.Get(root, "messages");
+    const state = Json.Get(root, "state");
+    if (Json.Type(idVal) != "string") { return SessionFail("InvalidSessionId"); }
+    if (!MessagesValid(messages)) { return SessionFail("InvalidSessionMessages"); }
+    if (Json.Type(state) != "object") { return SessionFail("InvalidSessionState"); }
+    return new SessionResult { Ok: true, Code: "", Session: new Session { Id: Json.AsString(idVal), Messages: messages, State: state } };
+}
+
+// @api Create an agent; MaxSteps 0 defers to RunConfig.MaxSteps. | 创建智能体；MaxSteps 为 0 时沿用 RunConfig.MaxSteps。
+pub fn NewAgent(name: string, model: string, instruction: string) -> Agent {
+    return new Agent { Name: name, Model: model, Instruction: instruction, MaxSteps: 0 };
+}
+
+// @api Default bounds: 8 model calls, 1024 completion tokens, 512 KiB request, 1 MiB response, 64 KiB arguments and tool output. | 默认上限：8 次模型调用、1024 输出令牌、512 KiB 请求、1 MiB 响应、64 KiB 参数与工具输出。
+pub fn DefaultConfig() -> RunConfig {
+    return new RunConfig { MaxSteps: 8, MaxCompletionTokens: 1024, MaxRequestBytes: 524288, MaxResponseBytes: 1048576, MaxArgumentBytes: 65536, MaxToolOutputBytes: 65536 };
+}
+
+fn ConfigError(config: RunConfig) -> string {
+    if (config.MaxSteps < 1 || config.MaxSteps > 64) { return "InvalidMaxSteps"; }
+    if (config.MaxCompletionTokens < 1 || config.MaxCompletionTokens > 1048576) { return "InvalidMaxCompletionTokens"; }
+    if (config.MaxRequestBytes < 1 || config.MaxRequestBytes > 1048576) { return "InvalidMaxRequestBytes"; }
+    if (config.MaxResponseBytes < 1 || config.MaxResponseBytes > 1048576) { return "InvalidMaxResponseBytes"; }
+    if (config.MaxArgumentBytes < 1 || config.MaxArgumentBytes > 262144) { return "InvalidMaxArgumentBytes"; }
+    if (config.MaxToolOutputBytes < 1 || config.MaxToolOutputBytes > 1048576) { return "InvalidMaxToolOutputBytes"; }
+    return "";
+}
+
+fn AgentError(agent: Agent) -> string {
+    if (!ValidName(agent.Name, 256)) { return "InvalidAgentName"; }
+    if (agent.Instruction.AsBytes().Len() > 262144) { return "InstructionTooLong"; }
+    if (agent.MaxSteps < 0 || agent.MaxSteps > 64) { return "InvalidAgentMaxSteps"; }
+    return "";
+}
+
+fn EffectiveMaxSteps(agent: Agent, config: RunConfig) -> int32 {
+    if (agent.MaxSteps > 0 && agent.MaxSteps < config.MaxSteps) { return agent.MaxSteps; }
+    return config.MaxSteps;
+}
+
+fn Failed(code: string) -> RunResult {
+    const trace = new Trace { Events: List.New(), PromptTokens: 0, CompletionTokens: 0, TotalTokens: 0, Steps: 0 };
+    trace.Record("error", 0, "", "", false, "", code);
+    return new RunResult { Ok: false, Code: code, Text: "", Steps: 0, Events: trace.Events, PromptTokens: 0, CompletionTokens: 0, TotalTokens: 0 };
+}
+
+fn RequestMessages(agent: Agent, session: Session) -> string {
+    const arr = Json.Array();
+    if (agent.Instruction != "") {
+        const sys = Json.Object();
+        Json.Put(sys, "role", Json.FromString("system"));
+        Json.Put(sys, "content", Json.FromString(agent.Instruction));
+        Json.Push(arr, sys);
+    }
+    var i: int64 = 0;
+    while (i < Json.Len(session.Messages)) {
+        Json.Push(arr, Json.Get(session.Messages, "[" + ToString(i) + "]"));
+        i += 1;
+    }
+    return Json.Stringify(arr);
+}
+
+fn SchemaContains(schemas: json, name: string) -> bool {
+    var i: int64 = 0;
+    while (i < Json.Len(schemas)) {
+        const tool = Json.Get(schemas, "[" + ToString(i) + "]");
+        if (Json.AsString(Json.Get(tool, "function.name")) == name) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn DispatchTools(tools: Toolset, schemas: json, session: Session, calls: json, config: RunConfig, trace: Trace) -> string {
+    var i: int64 = 0;
+    while (i < Json.Len(calls)) {
+        const call = Json.Get(calls, "[" + ToString(i) + "]");
+        const id = Json.AsString(Json.Get(call, "id"));
+        const name = Json.AsString(Json.Get(call, "function.name"));
+        const args = Json.AsString(Json.Get(call, "function.arguments"));
+        var ok = false;
+        var content = "";
+        var code = "";
+        if (!ai.ValidateToolArguments(args, config.MaxArgumentBytes)) {
+            code = "InvalidToolArguments";
+            content = "Error: InvalidToolArguments";
+        } else if (!SchemaContains(schemas, name)) {
+            code = "UnknownTool";
+            content = "Error: UnknownTool";
+        } else {
+            const result = tools.Call(name, args);
+            if (result.Ok) {
+                if (result.Content.AsBytes().Len() > config.MaxToolOutputBytes) {
+                    code = "ToolOutputTooLarge";
+                    content = "Error: ToolOutputTooLarge";
+                } else {
+                    ok = true;
+                    content = result.Content;
+                }
+            } else {
+                code = result.Error;
+                if (code == "") { code = "ToolFailed"; }
+                content = "Error: " + code;
+            }
+        }
+        trace.Record("tool", trace.Steps, name, id, ok, content, code);
+        if (!session.AddToolResult(id, content)) { return "SessionAppendFailed"; }
+        i += 1;
+    }
+    return "";
+}
+
+fn ExecuteLoop(agent: Agent, model: Model, tools: Toolset, session: Session, config: RunConfig, sink: TextSink) -> RunResult {
+    const trace = new Trace { Events: List.New(), PromptTokens: 0, CompletionTokens: 0, TotalTokens: 0, Steps: 0 };
+    var ok = false;
+    var code = "";
+    var text = "";
+    var lastText = "";
+    const agentCode = AgentError(agent);
+    if (agentCode != "") {
+        trace.Record("error", 0, agent.Name, "", false, "", agentCode);
+        code = agentCode;
+    } else {
+        const toolsJson = tools.Schemas();
+        if (!ValidJson(toolsJson, 1048576)) {
+            trace.Record("error", 0, agent.Name, "", false, "", "InvalidToolSchemas");
+            code = "InvalidToolSchemas";
+        } else {
+            const schemas = Json.Parse(toolsJson);
+            const maxSteps = EffectiveMaxSteps(agent, config);
+            var running = true;
+            while (running) {
+                if (trace.Steps >= maxSteps) {
+                    trace.Record("error", trace.Steps, agent.Name, "", false, "", "MaxStepsExceeded");
+                    code = "MaxStepsExceeded";
+                    text = lastText;
+                    break;
+                }
+                const messagesJson = RequestMessages(agent, session);
+                const request = ai.BuildChat(agent.Model, messagesJson, toolsJson, false, config.MaxCompletionTokens, config.MaxRequestBytes);
+                if (!request.Ok) {
+                    trace.Record("error", trace.Steps, agent.Name, "", false, "", request.Code);
+                    code = request.Code;
+                    text = lastText;
+                    break;
+                }
+                trace.Steps += 1;
+                const response = model.Generate(request.Body, sink);
+                trace.AddUsage(response.Usage);
+                if (!response.Ok) {
+                    trace.Record("error", trace.Steps, agent.Name, "", false, "", response.Code);
+                    code = response.Code;
+                    text = lastText;
+                    break;
+                }
+                if (response.FinishReason == "tool_calls") {
+                    trace.Record("model", trace.Steps, agent.Name, "", true, response.Content, "");
+                    session.AddAssistantCalls(response.Content, response.ToolCalls);
+                    const dispatchCode = DispatchTools(tools, schemas, session, response.ToolCalls, config, trace);
+                    if (dispatchCode != "") {
+                        trace.Record("error", trace.Steps, agent.Name, "", false, "", dispatchCode);
+                        code = dispatchCode;
+                        text = lastText;
+                        break;
+                    }
+                    continue;
+                }
+                if (response.Content != "") { lastText = response.Content; }
+                session.AddMessage("assistant", response.Content);
+                if (response.FinishReason != "stop") {
+                    var detail = "IncompleteResponse";
+                    if (response.FinishReason == "length") { detail = "LengthLimit"; }
+                    if (response.FinishReason == "content_filter") { detail = "ContentFiltered"; }
+                    trace.Record("error", trace.Steps, agent.Name, "", false, response.Content, detail);
+                    code = detail;
+                    text = lastText;
+                    break;
+                }
+                trace.Record("final", trace.Steps, agent.Name, "", true, response.Content, "");
+                ok = true;
+                code = "";
+                text = response.Content;
+                break;
+            }
+        }
+    }
+    return new RunResult { Ok: ok, Code: code, Text: text, Steps: trace.Steps, Events: trace.Events, PromptTokens: trace.PromptTokens, CompletionTokens: trace.CompletionTokens, TotalTokens: trace.TotalTokens };
+}
+
+// @api Run one bounded tool-calling loop on the existing session without streaming. | 在已有会话上运行一次有界工具调用循环，不使用流式输出。
+pub fn Loop(agent: Agent, model: Model, tools: Toolset, session: Session, config: RunConfig) -> RunResult {
+    return LoopStream(agent, model, tools, session, config, new NoSink {});
+}
+
+// @api Run one bounded tool-calling loop on the existing session and forward text deltas to sink. | 在已有会话上运行一次有界工具调用循环，并把文本增量转发给 sink。
+pub fn LoopStream(agent: Agent, model: Model, tools: Toolset, session: Session, config: RunConfig, sink: TextSink) -> RunResult {
+    const code = ConfigError(config);
+    if (code != "") { return Failed(code); }
+    return ExecuteLoop(agent, model, tools, session, config, sink);
+}
+
+// @api Append a user message to the session, then run one bounded tool-calling loop. | 向会话追加用户消息，然后运行一次有界工具调用循环。
+pub fn Run(agent: Agent, model: Model, tools: Toolset, session: Session, userMessage: string, config: RunConfig) -> RunResult {
+    return RunStream(agent, model, tools, session, userMessage, config, new NoSink {});
+}
+
+// @api Append a non-empty user message, run the bounded loop and forward text deltas to sink. | 追加非空用户消息，运行有界循环并把文本增量转发给 sink。
+pub fn RunStream(agent: Agent, model: Model, tools: Toolset, session: Session, userMessage: string, config: RunConfig, sink: TextSink) -> RunResult {
+    const code = ConfigError(config);
+    if (code != "") { return Failed(code); }
+    if (userMessage == "") { return Failed("EmptyUserMessage"); }
+    if (!session.AddMessage("user", userMessage)) { return Failed("InvalidUserMessage"); }
+    return ExecuteLoop(agent, model, tools, session, config, sink);
+}

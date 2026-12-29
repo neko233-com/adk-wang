@@ -1,0 +1,311 @@
+import "../src/Lib.wang" as Adk;
+import ai;
+
+class AdkScriptedModel implements Adk.Model {
+    Replies: List<string>;
+    Seen: List<string>;
+    Next: int32;
+    Deltas: List<string>;
+    fn Generate(bodyJson: string, sink: Adk.TextSink) -> ai.ChatResponse {
+        self.Seen.Push(bodyJson);
+        if (self.Next >= self.Replies.Len()) {
+            return new ai.ChatResponse { Ok: false, Code: "NoMoreReplies", Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() };
+        }
+        const body = self.Replies.Get(self.Next);
+        self.Next += 1;
+        var i: int32 = 0;
+        while (i < self.Deltas.Len()) {
+            sink.OnDelta(self.Deltas.Get(i));
+            i += 1;
+        }
+        return ai.ParseChatResponse(body, 65536);
+    }
+}
+
+class AdkBrokenModel implements Adk.Model {
+    fn Generate(bodyJson: string, sink: Adk.TextSink) -> ai.ChatResponse {
+        return new ai.ChatResponse { Ok: false, Code: "TransportDown", Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() };
+    }
+}
+
+class AdkCaptureSink implements Adk.TextSink {
+    Text: string;
+    fn OnDelta(text: string) { self.Text = self.Text + text; }
+}
+
+class AdkNoTools implements Adk.Toolset {
+    fn Schemas() -> string { return "[]"; }
+    fn Call(name: string, argumentsJson: string) -> Adk.ToolResult {
+        return new Adk.ToolResult { Ok: false, Content: "", Error: "UnknownTool" };
+    }
+}
+
+class AdkMathTools implements Adk.Toolset {
+    Calls: int32;
+    fn Schemas() -> string {
+        const specs: List<Adk.ToolSpec> = List.New();
+        specs.Push(Adk.NewToolSpec("add", "Add two integer fields a and b", r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"]}"#));
+        specs.Push(Adk.NewToolSpec("fail_tool", "Always fails", r#"{"type":"object","properties":{}}"#));
+        specs.Push(Adk.NewToolSpec("big_tool", "Returns a ten character payload", r#"{"type":"object","properties":{}}"#));
+        const built = Adk.BuildSchemas(specs);
+        Assert(built.Ok);
+        return built.Json;
+    }
+    fn Call(name: string, argumentsJson: string) -> Adk.ToolResult {
+        self.Calls += 1;
+        if (name == "add") {
+            const args = Json.Parse(argumentsJson);
+            const a = Json.AsI64(Json.Get(args, "a"));
+            const b = Json.AsI64(Json.Get(args, "b"));
+            return new Adk.ToolResult { Ok: true, Content: ToString(a + b), Error: "" };
+        }
+        if (name == "fail_tool") { return new Adk.ToolResult { Ok: false, Content: "", Error: "Boom" }; }
+        return new Adk.ToolResult { Ok: true, Content: "0123456789", Error: "" };
+    }
+}
+
+const ADK_TEXT_HELLO = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}"#;
+const ADK_TEXT_PARTIAL = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"partial"},"finish_reason":"length"}]}"#;
+const ADK_CALL_ADD = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"add","arguments":"{\"a\":1,\"b\":2}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#;
+const ADK_CALL_MISSING = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_9","type":"function","function":{"name":"missing","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
+const ADK_CALL_BAD_ARGS = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_2","type":"function","function":{"name":"add","arguments":"[]"}}]},"finish_reason":"tool_calls"}]}"#;
+const ADK_CALL_FAIL = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_3","type":"function","function":{"name":"fail_tool","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
+const ADK_CALL_BIG = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_4","type":"function","function":{"name":"big_tool","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
+const ADK_FINAL_DONE = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"Done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23}}"#;
+
+fn AdkModel(replies: List<string>) -> AdkScriptedModel {
+    return new AdkScriptedModel { Replies: replies, Seen: List.New(), Next: 0, Deltas: List.New() };
+}
+
+@Test
+fn RunsPlainTextTurnAndStoresHistory() {
+    const replies: List<string> = List.New();
+    replies.Push(ADK_TEXT_HELLO);
+    const model = AdkModel(replies);
+    const tools = new AdkNoTools {};
+    const agent = Adk.NewAgent("assistant", "provider/model", "");
+    const session = Adk.NewSession("s1");
+    const config = Adk.DefaultConfig();
+    const result = Adk.Run(agent, model, tools, session, "Hi", config);
+    Assert(result.Ok);
+    AssertEq(result.Code, "");
+    AssertEq(result.Text, "Hello");
+    AssertEq(result.Steps, 1);
+    AssertEq(result.PromptTokens, 12);
+    AssertEq(result.CompletionTokens, 5);
+    AssertEq(result.TotalTokens, 17);
+    AssertEq(result.Events.Len(), 1);
+    AssertEq(result.Events.Get(0).Kind, "final");
+    AssertEq(result.Events.Get(0).Name, "assistant");
+    AssertEq(session.Messages.Len(), 2);
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[0].role")), "user");
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[0].content")), "Hi");
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[1].role")), "assistant");
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[1].content")), "Hello");
+    const request = Json.Parse(model.Seen.Get(0));
+    AssertEq(Json.AsString(Json.Get(request, "model")), "provider/model");
+    AssertEq(Json.Len(Json.Get(request, "messages")), 1);
+    Assert(Json.Get(request, "stream").AsBool() == false);
+}
+
+@Test
+fn RejectsEmptyUserMessageAndBadConfig() {
+    const replies: List<string> = List.New();
+    const model = AdkModel(replies);
+    const tools = new AdkNoTools {};
+    const agent = Adk.NewAgent("assistant", "provider/model", "");
+    const session = Adk.NewSession("s1");
+    const config = Adk.DefaultConfig();
+    const empty = Adk.Run(agent, model, tools, session, "", config);
+    Assert(!empty.Ok);
+    AssertEq(empty.Code, "EmptyUserMessage");
+    AssertEq(session.Messages.Len(), 0);
+    const bad = new Adk.RunConfig { MaxSteps: 0, MaxCompletionTokens: 1024, MaxRequestBytes: 524288, MaxResponseBytes: 1048576, MaxArgumentBytes: 65536, MaxToolOutputBytes: 65536 };
+    const rejected = Adk.Run(agent, model, tools, session, "Hi", bad);
+    Assert(!rejected.Ok);
+    AssertEq(rejected.Code, "InvalidMaxSteps");
+    AssertEq(session.Messages.Len(), 0);
+}
+
+@Test
+fn PrependsInstructionWithoutStoringIt() {
+    const replies: List<string> = List.New();
+    replies.Push(ADK_TEXT_HELLO);
+    const model = AdkModel(replies);
+    const tools = new AdkNoTools {};
+    const agent = Adk.NewAgent("assistant", "provider/model", "Be terse");
+    const session = Adk.NewSession("s1");
+    const result = Adk.Run(agent, model, tools, session, "Hi", Adk.DefaultConfig());
+    Assert(result.Ok);
+    const request = Json.Parse(model.Seen.Get(0));
+    AssertEq(Json.AsString(Json.Get(request, "messages[0].role")), "system");
+    AssertEq(Json.AsString(Json.Get(request, "messages[0].content")), "Be terse");
+    AssertEq(Json.AsString(Json.Get(request, "messages[1].role")), "user");
+    AssertEq(session.Messages.Len(), 2);
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[0].role")), "user");
+}
+
+@Test
+fn ExecutesToolCallAndFeedsResultBack() {
+    const replies: List<string> = List.New();
+    replies.Push(ADK_CALL_ADD);
+    replies.Push(ADK_FINAL_DONE);
+    const model = AdkModel(replies);
+    const tools = new AdkMathTools { Calls: 0 };
+    const agent = Adk.NewAgent("assistant", "provider/model", "");
+    const session = Adk.NewSession("s1");
+    const result = Adk.Run(agent, model, tools, session, "1+2?", Adk.DefaultConfig());
+    Assert(result.Ok);
+    AssertEq(result.Text, "Done");
+    AssertEq(result.Steps, 2);
+    AssertEq(tools.Calls, 1);
+    AssertEq(result.PromptTokens, 30);
+    AssertEq(result.CompletionTokens, 5);
+    AssertEq(result.TotalTokens, 35);
+    AssertEq(result.Events.Len(), 3);
+    AssertEq(result.Events.Get(0).Kind, "model");
+    AssertEq(result.Events.Get(1).Kind, "tool");
+    AssertEq(result.Events.Get(1).Name, "add");
+    AssertEq(result.Events.Get(1).CallId, "call_1");
+    Assert(result.Events.Get(1).Ok);
+    AssertEq(result.Events.Get(1).Content, "3");
+    AssertEq(result.Events.Get(2).Kind, "final");
+    AssertEq(session.Messages.Len(), 4);
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[1].role")), "assistant");
+    AssertEq(Json.Len(Json.Get(session.Messages, "[1].tool_calls")), 1);
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[2].role")), "tool");
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[2].tool_call_id")), "call_1");
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[2].content")), "3");
+    const second = Json.Parse(model.Seen.Get(1));
+    AssertEq(Json.Len(Json.Get(second, "messages")), 3);
+    AssertEq(Json.AsString(Json.Get(second, "messages[2].role")), "tool");
+    AssertEq(Json.AsString(Json.Get(second, "messages[2].content")), "3");
+    Assert(Json.Len(Json.Get(second, "tools[0].function.parameters.properties")) > 0);
+}
+
+@Test
+fn UnknownToolNeverReachesToolset() {
+    const replies: List<string> = List.New();
+    replies.Push(ADK_CALL_MISSING);
+    replies.Push(ADK_FINAL_DONE);
+    const model = AdkModel(replies);
+    const tools = new AdkMathTools { Calls: 0 };
+    const agent = Adk.NewAgent("assistant", "provider/model", "");
+    const session = Adk.NewSession("s1");
+    const result = Adk.Run(agent, model, tools, session, "go", Adk.DefaultConfig());
+    Assert(result.Ok);
+    AssertEq(tools.Calls, 0);
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[2].content")), "Error: UnknownTool");
+    AssertEq(result.Events.Get(1).Code, "UnknownTool");
+    Assert(!result.Events.Get(1).Ok);
+}
+
+@Test
+fn InvalidArgumentsNeverReachToolset() {
+    const replies: List<string> = List.New();
+    replies.Push(ADK_CALL_BAD_ARGS);
+    replies.Push(ADK_FINAL_DONE);
+    const model = AdkModel(replies);
+    const tools = new AdkMathTools { Calls: 0 };
+    const agent = Adk.NewAgent("assistant", "provider/model", "");
+    const session = Adk.NewSession("s1");
+    const result = Adk.Run(agent, model, tools, session, "go", Adk.DefaultConfig());
+    Assert(result.Ok);
+    AssertEq(tools.Calls, 0);
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[2].content")), "Error: InvalidToolArguments");
+    AssertEq(result.Events.Get(1).Code, "InvalidToolArguments");
+}
+
+@Test
+fn ToolFailureAndOversizedOutputBecomeErrorMessages() {
+    const replies: List<string> = List.New();
+    replies.Push(ADK_CALL_FAIL);
+    replies.Push(ADK_CALL_BIG);
+    replies.Push(ADK_FINAL_DONE);
+    const model = AdkModel(replies);
+    const tools = new AdkMathTools { Calls: 0 };
+    const agent = Adk.NewAgent("assistant", "provider/model", "");
+    const session = Adk.NewSession("s1");
+    const config = new Adk.RunConfig { MaxSteps: 8, MaxCompletionTokens: 1024, MaxRequestBytes: 524288, MaxResponseBytes: 1048576, MaxArgumentBytes: 65536, MaxToolOutputBytes: 4 };
+    const result = Adk.Run(agent, model, tools, session, "go", config);
+    Assert(result.Ok);
+    AssertEq(tools.Calls, 2);
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[2].content")), "Error: Boom");
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[4].content")), "Error: ToolOutputTooLarge");
+    AssertEq(result.Events.Get(1).Code, "Boom");
+    AssertEq(result.Events.Get(3).Code, "ToolOutputTooLarge");
+}
+
+@Test
+fn MaxStepsStopsEndlessToolCalls() {
+    const replies: List<string> = List.New();
+    replies.Push(ADK_CALL_ADD);
+    replies.Push(ADK_CALL_ADD);
+    const model = AdkModel(replies);
+    const tools = new AdkMathTools { Calls: 0 };
+    var agent = Adk.NewAgent("assistant", "provider/model", "");
+    agent.MaxSteps = 2;
+    const session = Adk.NewSession("s1");
+    const result = Adk.Run(agent, model, tools, session, "loop", Adk.DefaultConfig());
+    Assert(!result.Ok);
+    AssertEq(result.Code, "MaxStepsExceeded");
+    AssertEq(result.Steps, 2);
+    AssertEq(tools.Calls, 2);
+    AssertEq(model.Seen.Len(), 2);
+    AssertEq(result.Events.Get(result.Events.Len() - 1).Code, "MaxStepsExceeded");
+}
+
+@Test
+fn ModelFailurePropagatesCode() {
+    const model = new AdkBrokenModel {};
+    const tools = new AdkNoTools {};
+    const agent = Adk.NewAgent("assistant", "provider/model", "");
+    const session = Adk.NewSession("s1");
+    const result = Adk.Run(agent, model, tools, session, "Hi", Adk.DefaultConfig());
+    Assert(!result.Ok);
+    AssertEq(result.Code, "TransportDown");
+    AssertEq(result.Steps, 1);
+    AssertEq(result.Events.Len(), 1);
+    AssertEq(result.Events.Get(0).Kind, "error");
+    AssertEq(result.Events.Get(0).Code, "TransportDown");
+    AssertEq(session.Messages.Len(), 1);
+}
+
+@Test
+fn LengthFinishReportsPartialTextOnce() {
+    const replies: List<string> = List.New();
+    replies.Push(ADK_TEXT_PARTIAL);
+    const model = AdkModel(replies);
+    const tools = new AdkNoTools {};
+    const agent = Adk.NewAgent("assistant", "provider/model", "");
+    const session = Adk.NewSession("s1");
+    const result = Adk.Run(agent, model, tools, session, "Hi", Adk.DefaultConfig());
+    Assert(!result.Ok);
+    AssertEq(result.Code, "LengthLimit");
+    AssertEq(result.Text, "partial");
+    AssertEq(session.Messages.Len(), 2);
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[1].content")), "partial");
+}
+
+@Test
+fn StreamSinkReceivesDeltasAndLoopContinuesSession() {
+    const replies: List<string> = List.New();
+    replies.Push(ADK_TEXT_HELLO);
+    replies.Push(ADK_TEXT_HELLO);
+    const model = AdkModel(replies);
+    model.Deltas.Push("Hel");
+    model.Deltas.Push("lo");
+    const tools = new AdkNoTools {};
+    const agent = Adk.NewAgent("assistant", "provider/model", "");
+    const session = Adk.NewSession("s1");
+    const sink = new AdkCaptureSink { Text: "" };
+    const result = Adk.RunStream(agent, model, tools, session, "Hi", Adk.DefaultConfig(), sink);
+    Assert(result.Ok);
+    AssertEq(sink.Text, "Hello");
+    AssertEq(session.Messages.Len(), 2);
+    const looped = Adk.Loop(agent, model, tools, session, Adk.DefaultConfig());
+    Assert(looped.Ok);
+    AssertEq(session.Messages.Len(), 3);
+    const request = Json.Parse(model.Seen.Get(1));
+    AssertEq(Json.Len(Json.Get(request, "messages")), 2);
+}
