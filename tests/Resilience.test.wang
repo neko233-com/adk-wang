@@ -1,0 +1,725 @@
+import "../src/Lib.wang" as Adk;
+import ai;
+
+class ResModel implements Adk.Model {
+    Replies: List<string>;
+    Seen: List<string>;
+    Next: int32;
+    fn Generate(bodyJson: string, sink: Adk.TextSink) -> ai.ChatResponse {
+        self.Seen.Push(bodyJson);
+        if (self.Next >= self.Replies.Len()) { return ResFailure("NoMoreReplies"); }
+        const reply = self.Replies.Get(self.Next);
+        self.Next += 1;
+        if (reply.StartsWith("ERR:")) { return ResFailure(reply.Substr(4, reply.Len() - 4)); }
+        return ai.ParseChatResponse(reply, 65536);
+    }
+}
+
+fn ResFailure(code: string) -> ai.ChatResponse {
+    return new ai.ChatResponse { Ok: false, Code: code, Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() };
+}
+
+class ResTools implements Adk.Toolset {
+    Calls: int32;
+    LastName: string;
+    LastArgs: string;
+    fn Schemas() -> string {
+        const specs: List<Adk.ToolSpec> = List.New();
+        specs.Push(Adk.NewToolSpec("echo", "Echo", r#"{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":10},"count":{"type":"integer","minimum":1,"maximum":5}},"required":["text"],"additionalProperties":false}"#));
+        specs.Push(Adk.NewToolSpec("mode", "Mode", r#"{"type":"object","properties":{"pick":{"type":"string","enum":["a","b"]},"tags":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":2},"nested":{"type":"object","properties":{"flag":{"type":"boolean"}},"required":["flag"],"additionalProperties":false},"num":{"type":"number"},"maybe":{"type":["string","null"]}},"required":["pick"],"additionalProperties":false}"#));
+        specs.Push(Adk.NewToolSpec("fail", "Fail", r#"{"type":"object"}"#));
+        return Adk.BuildSchemas(specs).Json;
+    }
+    fn Call(name: string, argumentsJson: string) -> Adk.ToolResult {
+        self.Calls += 1;
+        self.LastName = name;
+        self.LastArgs = argumentsJson;
+        if (name == "fail") { return new Adk.ToolResult { Ok: false, Content: "", Error: "Boom" }; }
+        return new Adk.ToolResult { Ok: true, Content: "ok", Error: "" };
+    }
+}
+
+class ResPolicy implements Adk.Policy {
+    DenyModel: bool;
+    DenyTool: string;
+    DenyCode: string;
+    ModelChecks: int32;
+    ToolChecks: int32;
+    fn CheckModel(bodyJson: string) -> Adk.PolicyDecision {
+        self.ModelChecks += 1;
+        if (self.DenyModel) { return new Adk.PolicyDecision { Allow: false, Code: self.DenyCode }; }
+        return new Adk.PolicyDecision { Allow: true, Code: "" };
+    }
+    fn CheckTool(name: string, argumentsJson: string) -> Adk.PolicyDecision {
+        self.ToolChecks += 1;
+        if (self.DenyTool != "" && name == self.DenyTool) { return new Adk.PolicyDecision { Allow: false, Code: self.DenyCode }; }
+        return new Adk.PolicyDecision { Allow: true, Code: "" };
+    }
+}
+
+class ResHttp implements Adk.HttpTransport {
+    Ok: bool;
+    Status: int64;
+    Code: string;
+    Body: string;
+    Bodies: List<string>;
+    Next: int32;
+    Posts: int32;
+    SeenUrl: string;
+    SeenBody: string;
+    SeenAuth: string;
+    fn Post(url: string, headers: Map<string, string>, body: string) -> Adk.HttpReply {
+        self.Posts += 1;
+        self.SeenUrl = url;
+        self.SeenBody = body;
+        if (headers.Has("Authorization")) { self.SeenAuth = headers.Get("Authorization"); }
+        var outBody = self.Body;
+        if (self.Next < self.Bodies.Len()) {
+            outBody = self.Bodies.Get(self.Next);
+            self.Next += 1;
+        }
+        return new Adk.HttpReply { Ok: self.Ok, Status: self.Status, Code: self.Code, Body: outBody };
+    }
+}
+
+// ---------------------------------------------------------------- fixture builders
+
+fn ResTextReply(text: string, promptTok: int32, completionTok: int32) -> string {
+    const message = Json.Object();
+    Json.Put(message, "role", Json.FromString("assistant"));
+    Json.Put(message, "content", Json.FromString(text));
+    const choice = Json.Object();
+    Json.Put(choice, "index", Json.FromI64(0));
+    Json.Put(choice, "message", message);
+    Json.Put(choice, "finish_reason", Json.FromString("stop"));
+    const choices = Json.Array();
+    Json.Push(choices, choice);
+    const usage = Json.Object();
+    Json.Put(usage, "prompt_tokens", Json.FromI64(promptTok as int64));
+    Json.Put(usage, "completion_tokens", Json.FromI64(completionTok as int64));
+    Json.Put(usage, "total_tokens", Json.FromI64((promptTok + completionTok) as int64));
+    const root = Json.Object();
+    Json.Put(root, "choices", choices);
+    Json.Put(root, "usage", usage);
+    return Json.Stringify(root);
+}
+
+fn ResCallsReply(calls: json, promptTok: int32, completionTok: int32) -> string {
+    const message = Json.Object();
+    Json.Put(message, "role", Json.FromString("assistant"));
+    Json.Put(message, "content", Json.Null());
+    Json.Put(message, "tool_calls", calls);
+    const choice = Json.Object();
+    Json.Put(choice, "index", Json.FromI64(0));
+    Json.Put(choice, "message", message);
+    Json.Put(choice, "finish_reason", Json.FromString("tool_calls"));
+    const choices = Json.Array();
+    Json.Push(choices, choice);
+    const usage = Json.Object();
+    Json.Put(usage, "prompt_tokens", Json.FromI64(promptTok as int64));
+    Json.Put(usage, "completion_tokens", Json.FromI64(completionTok as int64));
+    Json.Put(usage, "total_tokens", Json.FromI64((promptTok + completionTok) as int64));
+    const root = Json.Object();
+    Json.Put(root, "choices", choices);
+    Json.Put(root, "usage", usage);
+    return Json.Stringify(root);
+}
+
+fn ResCall(id: string, name: string, args: string) -> json {
+    const fnObj = Json.Object();
+    Json.Put(fnObj, "name", Json.FromString(name));
+    Json.Put(fnObj, "arguments", Json.FromString(args));
+    const call = Json.Object();
+    Json.Put(call, "id", Json.FromString(id));
+    Json.Put(call, "type", Json.FromString("function"));
+    Json.Put(call, "function", fnObj);
+    return call;
+}
+
+fn ResCallReply(id: string, name: string, args: string) -> string {
+    const calls = Json.Array();
+    Json.Push(calls, ResCall(id, name, args));
+    return ResCallsReply(calls, 10, 2);
+}
+
+fn ResReplies(items: List<string>) -> ResModel {
+    return new ResModel { Replies: items, Seen: List.New(), Next: 0 };
+}
+
+fn ResToolsFresh() -> ResTools {
+    return new ResTools { Calls: 0, LastName: "", LastArgs: "" };
+}
+
+// One schema-guarded tool call followed by a final text reply.
+fn RunModeCase(args: string, tools: ResTools) -> Adk.RunResult {
+    const replies: List<string> = List.New();
+    replies.Push(ResCallReply("call_1", "mode", args));
+    replies.Push(ResTextReply("Done", 3, 2));
+    const model = ResReplies(replies);
+    const session = Adk.NewSession("mode");
+    return Adk.Run(Adk.NewAgent("assistant", "provider/model", ""), model, tools, session, "go", Adk.DefaultConfig());
+}
+
+// One schema-guarded echo call followed by a final text reply.
+fn RunEchoCase(args: string, tools: ResTools) -> Adk.RunResult {
+    const replies: List<string> = List.New();
+    replies.Push(ResCallReply("call_1", "echo", args));
+    replies.Push(ResTextReply("Done", 3, 2));
+    const model = ResReplies(replies);
+    const session = Adk.NewSession("echo");
+    return Adk.Run(Adk.NewAgent("assistant", "provider/model", ""), model, tools, session, "go", Adk.DefaultConfig());
+}
+
+fn ClientCode(status: int64, ok: bool, replyCode: string, body: string, apiKey: string, maxBytes: int32, url: string) -> string {
+    const client = new Adk.OpenAiClient { Transport: new ResHttp { Ok: ok, Status: status, Code: replyCode, Body: body, Bodies: List.New(), Next: 0, Posts: 0, SeenUrl: "", SeenBody: "", SeenAuth: "" }, Url: url, ApiKey: apiKey, MaxResponseBytes: maxBytes };
+    const response = client.Generate(r#"{"model":"m"}"#, new Adk.NoSink {});
+    if (response.Ok) { return "OK"; }
+    return response.Code;
+}
+
+// ---------------------------------------------------------------- retry tests
+
+@Test
+fn RetriesTransientThenSucceeds() {
+    const replies: List<string> = List.New();
+    replies.Push("ERR:RateLimit");
+    replies.Push(ResTextReply("Hello", 12, 5));
+    const model = ResReplies(replies);
+    const tools = ResToolsFresh();
+    const session = Adk.NewSession("retry-1");
+    const config = Adk.DefaultConfig();
+    config.Retry.MaxAttempts = 3;
+    config.Retry.BaseDelayMs = 0;
+    config.Retry.RetryMode = "transient";
+    const result = Adk.Run(Adk.NewAgent("assistant", "provider/model", ""), model, tools, session, "hi", config);
+    Assert(result.Ok);
+    AssertEq(result.Text, "Hello");
+    AssertEq(model.Next, 2);
+    AssertEq(result.Steps, 1);
+    AssertEq(result.TotalTokens, 17);
+    AssertEq(result.Events.Len(), 2);
+    AssertEq(result.Events.Get(0).Kind, "retry");
+    AssertEq(result.Events.Get(0).Code, "RateLimit");
+    AssertEq(result.Events.Get(1).Kind, "final");
+}
+
+@Test
+fn RetryExhaustionReturnsLastFailureCode() {
+    const replies: List<string> = List.New();
+    replies.Push("ERR:ServerError");
+    replies.Push("ERR:ServerError");
+    replies.Push("ERR:ServerError");
+    const model = ResReplies(replies);
+    const tools = ResToolsFresh();
+    const session = Adk.NewSession("retry-2");
+    const config = Adk.DefaultConfig();
+    config.Retry.MaxAttempts = 3;
+    config.Retry.BaseDelayMs = 0;
+    const result = Adk.Run(Adk.NewAgent("assistant", "provider/model", ""), model, tools, session, "hi", config);
+    Assert(!result.Ok);
+    AssertEq(result.Code, "ServerError");
+    AssertEq(result.Steps, 1);
+    AssertEq(model.Next, 3);
+    AssertEq(result.Events.Len(), 3);
+    AssertEq(result.Events.Get(0).Kind, "retry");
+    AssertEq(result.Events.Get(1).Kind, "retry");
+    AssertEq(result.Events.Get(2).Kind, "error");
+    AssertEq(result.Events.Get(2).Code, "ServerError");
+    AssertEq(session.Messages.Len(), 1);
+}
+
+@Test
+fn NonTransientFailureIsNotRetried() {
+    const replies: List<string> = List.New();
+    replies.Push("ERR:HttpError");
+    replies.Push(ResTextReply("Hello", 1, 1));
+    const model = ResReplies(replies);
+    const config = Adk.DefaultConfig();
+    config.Retry.MaxAttempts = 3;
+    config.Retry.BaseDelayMs = 0;
+    const result = Adk.Run(Adk.NewAgent("assistant", "provider/model", ""), model, ResToolsFresh(), Adk.NewSession("retry-3"), "hi", config);
+    Assert(!result.Ok);
+    AssertEq(result.Code, "HttpError");
+    AssertEq(model.Next, 1);
+}
+
+@Test
+fn RetryListAndAllModes() {
+    const replies: List<string> = List.New();
+    replies.Push("ERR:CustomY");
+    replies.Push(ResTextReply("Hello", 1, 1));
+    const model = ResReplies(replies);
+    const config = Adk.DefaultConfig();
+    config.Retry.MaxAttempts = 2;
+    config.Retry.BaseDelayMs = 0;
+    config.Retry.RetryMode = "list";
+    config.Retry.RetryCodes = "CustomX, CustomY";
+    const okResult = Adk.Run(Adk.NewAgent("assistant", "provider/model", ""), model, ResToolsFresh(), Adk.NewSession("retry-4"), "hi", config);
+    Assert(okResult.Ok);
+    AssertEq(model.Next, 2);
+    const replies2: List<string> = List.New();
+    replies2.Push("ERR:CustomZ");
+    replies2.Push(ResTextReply("Hello", 1, 1));
+    const model2 = ResReplies(replies2);
+    const missResult = Adk.Run(Adk.NewAgent("assistant", "provider/model", ""), model2, ResToolsFresh(), Adk.NewSession("retry-5"), "hi", config);
+    Assert(!missResult.Ok);
+    AssertEq(missResult.Code, "CustomZ");
+    AssertEq(model2.Next, 1);
+    const replies3: List<string> = List.New();
+    replies3.Push("ERR:Anything");
+    replies3.Push(ResTextReply("Hello", 1, 1));
+    const model3 = ResReplies(replies3);
+    config.Retry.RetryMode = "all";
+    const allResult = Adk.Run(Adk.NewAgent("assistant", "provider/model", ""), model3, ResToolsFresh(), Adk.NewSession("retry-6"), "hi", config);
+    Assert(allResult.Ok);
+    AssertEq(model3.Next, 2);
+}
+
+@Test
+fn RetryDelayIsAppliedWithCap() {
+    const replies: List<string> = List.New();
+    replies.Push("ERR:Timeout");
+    replies.Push(ResTextReply("Hello", 1, 1));
+    const model = ResReplies(replies);
+    const config = Adk.DefaultConfig();
+    config.Retry.MaxAttempts = 2;
+    config.Retry.BaseDelayMs = 10;
+    config.Retry.MaxDelayMs = 10;
+    const result = Adk.Run(Adk.NewAgent("assistant", "provider/model", ""), model, ResToolsFresh(), Adk.NewSession("retry-7"), "hi", config);
+    Assert(result.Ok);
+    AssertEq(result.Events.Get(0).Kind, "retry");
+    // The wang test host does not advance Time.NowMs across Time.SleepMs, so the
+    // backoff schedule is asserted directly through the public helper.
+    const p = config.Retry;
+    AssertEq(Adk.RetryDelayMs(p, 1), 10);
+    AssertEq(Adk.RetryDelayMs(p, 2), 10);
+    p.MaxDelayMs = 25;
+    AssertEq(Adk.RetryDelayMs(p, 2), 20);
+    AssertEq(Adk.RetryDelayMs(p, 3), 25);
+    p.BaseDelayMs = 0;
+    AssertEq(Adk.RetryDelayMs(p, 3), 0);
+}
+
+@Test
+fn RetryAndBudgetConfigValidation() {
+    const agent = Adk.NewAgent("assistant", "provider/model", "");
+    const badAttempts = Adk.DefaultConfig();
+    badAttempts.Retry.MaxAttempts = 0;
+    AssertEq(Adk.Run(agent, ResReplies(List.New()), ResToolsFresh(), Adk.NewSession("v1"), "hi", badAttempts).Code, "InvalidRetryAttempts");
+    AssertEq(Adk.Run(agent, ResReplies(List.New()), ResToolsFresh(), Adk.NewSession("v1"), "hi", badAttempts).Code, "InvalidRetryAttempts");
+    const badRange = Adk.DefaultConfig();
+    badRange.Retry.BaseDelayMs = 100;
+    badRange.Retry.MaxDelayMs = 50;
+    AssertEq(Adk.Run(agent, ResReplies(List.New()), ResToolsFresh(), Adk.NewSession("v2"), "hi", badRange).Code, "InvalidRetryDelayRange");
+    const badMode = Adk.DefaultConfig();
+    badMode.Retry.RetryMode = "weird";
+    AssertEq(Adk.Run(agent, ResReplies(List.New()), ResToolsFresh(), Adk.NewSession("v3"), "hi", badMode).Code, "InvalidRetryMode");
+    const badCodes = Adk.DefaultConfig();
+    badCodes.Retry.RetryMode = "list";
+    AssertEq(Adk.Run(agent, ResReplies(List.New()), ResToolsFresh(), Adk.NewSession("v4"), "hi", badCodes).Code, "InvalidRetryCodes");
+    const badTokens = Adk.DefaultConfig();
+    badTokens.MaxTotalTokens = -1;
+    AssertEq(Adk.Run(agent, ResReplies(List.New()), ResToolsFresh(), Adk.NewSession("v5"), "hi", badTokens).Code, "InvalidMaxTotalTokens");
+    const badCalls = Adk.DefaultConfig();
+    badCalls.MaxToolCalls = 0;
+    AssertEq(Adk.Run(agent, ResReplies(List.New()), ResToolsFresh(), Adk.NewSession("v6"), "hi", badCalls).Code, "InvalidMaxToolCalls");
+    const badCtx = Adk.DefaultConfig();
+    badCtx.MaxContextMessages = 0;
+    AssertEq(Adk.Run(agent, ResReplies(List.New()), ResToolsFresh(), Adk.NewSession("v7"), "hi", badCtx).Code, "InvalidMaxContextMessages");
+    AssertEq(Adk.Run(agent, ResReplies(List.New()), ResToolsFresh(), Adk.NewSession("v8"), "", Adk.DefaultConfig()).Code, "EmptyUserMessage");
+}
+
+// ---------------------------------------------------------------- policy tests
+
+@Test
+fn PolicyDeniesModelCall() {
+    const model = ResReplies(List.New());
+    const policy = new ResPolicy { DenyModel: true, DenyTool: "", DenyCode: "", ModelChecks: 0, ToolChecks: 0 };
+    const session = Adk.NewSession("policy-1");
+    const result = Adk.RunGuarded(Adk.NewAgent("assistant", "provider/model", ""), model, ResToolsFresh(), session, "hi", Adk.DefaultConfig(), policy);
+    Assert(!result.Ok);
+    AssertEq(result.Code, "ModelDenied");
+    AssertEq(model.Next, 0);
+    AssertEq(policy.ModelChecks, 1);
+    AssertEq(result.Steps, 0);
+    AssertEq(session.Messages.Len(), 1);
+    AssertEq(result.Events.Len(), 1);
+    AssertEq(result.Events.Get(0).Kind, "error");
+    AssertEq(result.Events.Get(0).Code, "ModelDenied");
+    const policy2 = new ResPolicy { DenyModel: true, DenyTool: "", DenyCode: "BudgetPolicy", ModelChecks: 0, ToolChecks: 0 };
+    const loopSession = Adk.NewSession("policy-2");
+    loopSession.AddMessage("user", "hi");
+    const result2 = Adk.LoopGuarded(Adk.NewAgent("assistant", "provider/model", ""), ResReplies(List.New()), ResToolsFresh(), loopSession, Adk.DefaultConfig(), policy2);
+    Assert(!result2.Ok);
+    AssertEq(result2.Code, "BudgetPolicy");
+    AssertEq(loopSession.Messages.Len(), 1);
+}
+
+@Test
+fn PolicyDeniesToolCallAndKeepsLoopRunning() {
+    const calls = Json.Array();
+    Json.Push(calls, ResCall("call_1", "echo", r#"{"text":"hi"}"#));
+    const replies: List<string> = List.New();
+    replies.Push(ResCallsReply(calls, 10, 2));
+    replies.Push(ResTextReply("Done", 5, 3));
+    const model = ResReplies(replies);
+    const tools = ResToolsFresh();
+    const session = Adk.NewSession("policy-3");
+    const policy = new ResPolicy { DenyModel: false, DenyTool: "echo", DenyCode: "NeedsApproval", ModelChecks: 0, ToolChecks: 0 };
+    const result = Adk.RunGuarded(Adk.NewAgent("assistant", "provider/model", ""), model, tools, session, "hi", Adk.DefaultConfig(), policy);
+    Assert(result.Ok);
+    AssertEq(result.Text, "Done");
+    AssertEq(tools.Calls, 0);
+    AssertEq(policy.ToolChecks, 1);
+    AssertEq(session.Messages.Len(), 4);
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[2].content")), "Error: NeedsApproval");
+    AssertEq(result.Events.Get(1).Kind, "tool");
+    Assert(!result.Events.Get(1).Ok);
+    AssertEq(result.Events.Get(1).Code, "NeedsApproval");
+    const policy2 = new ResPolicy { DenyModel: false, DenyTool: "echo", DenyCode: "", ModelChecks: 0, ToolChecks: 0 };
+    const calls2 = Json.Array();
+    Json.Push(calls2, ResCall("call_1", "echo", r#"{"text":"hi"}"#));
+    const replies2: List<string> = List.New();
+    replies2.Push(ResCallsReply(calls2, 10, 2));
+    replies2.Push(ResTextReply("Done", 5, 3));
+    const session2 = Adk.NewSession("policy-4");
+    const result2 = Adk.RunGuarded(Adk.NewAgent("assistant", "provider/model", ""), ResReplies(replies2), ResToolsFresh(), session2, "hi", Adk.DefaultConfig(), policy2);
+    Assert(result2.Ok);
+    AssertEq(Json.AsString(Json.Get(session2.Messages, "[2].content")), "Error: ToolDenied");
+}
+
+// ---------------------------------------------------------------- budget tests
+
+@Test
+fn TokenBudgetStopsRunAfterResponse() {
+    const replies: List<string> = List.New();
+    replies.Push(ResTextReply("Hello", 30, 20));
+    const model = ResReplies(replies);
+    const config = Adk.DefaultConfig();
+    config.MaxTotalTokens = 40;
+    const session = Adk.NewSession("budget-1");
+    const result = Adk.Run(Adk.NewAgent("assistant", "provider/model", ""), model, ResToolsFresh(), session, "hi", config);
+    Assert(!result.Ok);
+    AssertEq(result.Code, "TokenBudgetExceeded");
+    AssertEq(result.Text, "");
+    AssertEq(result.TotalTokens, 50);
+    AssertEq(result.Steps, 1);
+    AssertEq(session.Messages.Len(), 1);
+    AssertEq(result.Events.Get(0).Code, "TokenBudgetExceeded");
+    const replies2: List<string> = List.New();
+    replies2.Push(ResTextReply("Hello", 30, 20));
+    const exact = Adk.DefaultConfig();
+    exact.MaxTotalTokens = 50;
+    const okResult = Adk.Run(Adk.NewAgent("assistant", "provider/model", ""), ResReplies(replies2), ResToolsFresh(), Adk.NewSession("budget-2"), "hi", exact);
+    Assert(okResult.Ok);
+    AssertEq(okResult.TotalTokens, 50);
+}
+
+@Test
+fn ToolCallBudgetRejectsExtrasAndKeepsSessionValid() {
+    const calls = Json.Array();
+    Json.Push(calls, ResCall("call_1", "echo", r#"{"text":"a"}"#));
+    Json.Push(calls, ResCall("call_2", "echo", r#"{"text":"b"}"#));
+    const replies: List<string> = List.New();
+    replies.Push(ResCallsReply(calls, 10, 2));
+    replies.Push(ResTextReply("Unreached", 1, 1));
+    const model = ResReplies(replies);
+    const tools = ResToolsFresh();
+    const config = Adk.DefaultConfig();
+    config.MaxToolCalls = 1;
+    const session = Adk.NewSession("budget-3");
+    const result = Adk.Run(Adk.NewAgent("assistant", "provider/model", ""), model, tools, session, "hi", config);
+    Assert(!result.Ok);
+    AssertEq(result.Code, "ToolCallBudgetExceeded");
+    AssertEq(tools.Calls, 1);
+    AssertEq(model.Next, 1);
+    AssertEq(result.Steps, 1);
+    AssertEq(session.Messages.Len(), 4);
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[2].content")), "ok");
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[3].content")), "Error: ToolCallBudgetExceeded");
+    AssertEq(result.Events.Get(2).Code, "ToolCallBudgetExceeded");
+    const reloaded = Adk.LoadSession(Adk.SaveSession(session));
+    Assert(reloaded.Ok);
+}
+
+// ---------------------------------------------------------------- schema validation tests
+
+@Test
+fn SchemaValidatesEchoArguments() {
+    const okTools = ResToolsFresh();
+    const okResult = RunEchoCase(r#"{"text":"hi","count":2}"#, okTools);
+    Assert(okResult.Ok);
+    AssertEq(okTools.Calls, 1);
+    Assert(okResult.Events.Get(1).Ok);
+    AssertEq(okResult.Events.Get(1).Code, "");
+    const cases: List<string> = List.New();
+    cases.Push(r#"{"text":5}"#);
+    cases.Push(r#"{"count":2}"#);
+    cases.Push(r#"{"text":"hi","extra":1}"#);
+    cases.Push(r#"{"text":""}"#);
+    cases.Push(r#"{"text":"12345678901"}"#);
+    cases.Push(r#"{"text":"hi","count":0}"#);
+    cases.Push(r#"{"text":"hi","count":6}"#);
+    cases.Push(r#"{"text":"hi","count":2.5}"#);
+    var i: int32 = 0;
+    while (i < cases.Len()) {
+        const tools = ResToolsFresh();
+        const result = RunEchoCase(cases.Get(i), tools);
+        Assert(result.Ok);
+        AssertEq(tools.Calls, 0);
+        Assert(!result.Events.Get(1).Ok);
+        AssertEq(result.Events.Get(1).Code, "SchemaValidationFailed");
+        AssertEq(result.Events.Get(1).Content, "Error: SchemaValidationFailed");
+        i += 1;
+    }
+    const argTools = ResToolsFresh();
+    const argResult = RunEchoCase("[]", argTools);
+    Assert(argResult.Ok);
+    AssertEq(argTools.Calls, 0);
+    AssertEq(argResult.Events.Get(1).Code, "InvalidToolArguments");
+    AssertEq(argResult.Events.Get(1).Content, "Error: InvalidToolArguments");
+}
+
+@Test
+fn SchemaValidatesNestedEnumAndArrayRules() {
+    const okTools = ResToolsFresh();
+    const okResult = RunModeCase(r#"{"pick":"a","tags":["x","y"],"nested":{"flag":true},"num":2.5,"maybe":null}"#, okTools);
+    Assert(okResult.Ok);
+    AssertEq(okTools.Calls, 1);
+    const okStr = RunModeCase(r#"{"pick":"b","maybe":"s"}"#, ResToolsFresh());
+    Assert(okStr.Ok);
+    Assert(okStr.Events.Get(1).Ok);
+    const cases: List<string> = List.New();
+    cases.Push(r#"{"pick":"c"}"#);
+    cases.Push(r#"{"pick":"a","tags":[]}"#);
+    cases.Push(r#"{"pick":"a","tags":["x","y","z"]}"#);
+    cases.Push(r#"{"pick":"a","tags":[5]}"#);
+    cases.Push(r#"{"pick":"a","nested":{"flag":"yes"}}"#);
+    cases.Push(r#"{"pick":"a","nested":{}}"#);
+    cases.Push(r#"{"pick":"a","nested":{"flag":true,"x":1}}"#);
+    cases.Push(r#"{"pick":"a","num":"2.5"}"#);
+    cases.Push(r#"{"pick":"a","maybe":3}"#);
+    cases.Push(r#"{"tags":["x"]}"#);
+    var i: int32 = 0;
+    while (i < cases.Len()) {
+        const tools = ResToolsFresh();
+        const result = RunModeCase(cases.Get(i), tools);
+        Assert(result.Ok);
+        AssertEq(tools.Calls, 0);
+        AssertEq(result.Events.Get(1).Code, "SchemaValidationFailed");
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------- context trimming tests
+
+@Test
+fn ContextTrimKeepsWholeUserTurns() {
+    const session = Adk.NewSession("ctx-1");
+    session.AddMessage("user", "u1");
+    session.AddMessage("assistant", "a1");
+    session.AddMessage("user", "u2");
+    session.AddMessage("assistant", "a2");
+    session.AddMessage("user", "u3");
+    session.AddMessage("assistant", "a3");
+    const replies: List<string> = List.New();
+    replies.Push(ResTextReply("final", 1, 1));
+    const model = ResReplies(replies);
+    const config = Adk.DefaultConfig();
+    config.MaxContextMessages = 4;
+    const result = Adk.Run(Adk.NewAgent("assistant", "provider/model", ""), model, ResToolsFresh(), session, "u4", config);
+    Assert(result.Ok);
+    const body = Json.Parse(model.Seen.Get(0));
+    const msgs = Json.Get(body, "messages");
+    AssertEq(Json.Len(msgs), 3);
+    AssertEq(Json.AsString(Json.Get(msgs, "[0].content")), "u3");
+    AssertEq(Json.AsString(Json.Get(msgs, "[2].content")), "u4");
+    AssertEq(session.Messages.Len(), 8);
+}
+
+@Test
+fn ContextTrimNeverStartsWithToolResult() {
+    const session = Adk.NewSession("ctx-2");
+    session.AddMessage("user", "u1");
+    const calls = Json.Array();
+    Json.Push(calls, ResCall("call_x", "echo", r#"{"text":"hi"}"#));
+    session.AddAssistantCalls("", calls);
+    session.AddToolResult("call_x", "ok");
+    session.AddMessage("assistant", "a1");
+    session.AddMessage("user", "u2");
+    session.AddMessage("assistant", "a2");
+    const replies: List<string> = List.New();
+    replies.Push(ResTextReply("final", 1, 1));
+    const model = ResReplies(replies);
+    const config = Adk.DefaultConfig();
+    config.MaxContextMessages = 3;
+    const result = Adk.Run(Adk.NewAgent("assistant", "provider/model", ""), model, ResToolsFresh(), session, "u3", config);
+    Assert(result.Ok);
+    const body = Json.Parse(model.Seen.Get(0));
+    const msgs = Json.Get(body, "messages");
+    AssertEq(Json.Len(msgs), 3);
+    AssertEq(Json.AsString(Json.Get(msgs, "[0].role")), "user");
+    AssertEq(Json.AsString(Json.Get(msgs, "[0].content")), "u2");
+    AssertEq(Json.AsString(Json.Get(msgs, "[1].content")), "a2");
+}
+
+// ---------------------------------------------------------------- sequential workflow tests
+
+@Test
+fn SequentialRunsAgentsAndPassesPreviousOutput() {
+    const replies: List<string> = List.New();
+    replies.Push(ResTextReply("First", 10, 2));
+    replies.Push(ResTextReply("Second", 20, 3));
+    const model = ResReplies(replies);
+    const agents: List<Adk.Agent> = List.New();
+    agents.Push(Adk.NewAgent("planner", "provider/model", ""));
+    agents.Push(Adk.NewAgent("writer", "provider/model", ""));
+    const session = Adk.NewSession("seq-1");
+    const result = Adk.RunSequential(agents, model, ResToolsFresh(), session, "Go", Adk.DefaultConfig());
+    Assert(result.Ok);
+    AssertEq(result.Text, "Second");
+    AssertEq(result.Steps, 2);
+    AssertEq(result.PromptTokens, 30);
+    AssertEq(result.CompletionTokens, 5);
+    AssertEq(result.TotalTokens, 35);
+    AssertEq(model.Next, 2);
+    AssertEq(session.Messages.Len(), 4);
+    const body2 = Json.Parse(model.Seen.Get(1));
+    const msgs2 = Json.Get(body2, "messages");
+    AssertEq(Json.Len(msgs2), 3);
+    AssertEq(Json.AsString(Json.Get(msgs2, "[2].role")), "user");
+    AssertEq(Json.AsString(Json.Get(msgs2, "[2].content")), "First");
+    AssertEq(result.Events.Len(), 2);
+    AssertEq(result.Events.Get(0).Kind, "final");
+    AssertEq(result.Events.Get(0).Step, 1);
+    AssertEq(result.Events.Get(1).Kind, "final");
+    AssertEq(result.Events.Get(1).Step, 2);
+    AssertEq(result.Events.Get(1).Name, "writer");
+}
+
+@Test
+fn SequentialPropagatesFailureAndRejectsEmptyWorkflow() {
+    const replies: List<string> = List.New();
+    replies.Push(ResTextReply("First", 1, 1));
+    replies.Push("ERR:Boom");
+    const model = ResReplies(replies);
+    const agents: List<Adk.Agent> = List.New();
+    agents.Push(Adk.NewAgent("planner", "provider/model", ""));
+    agents.Push(Adk.NewAgent("writer", "provider/model", ""));
+    const result = Adk.RunSequential(agents, model, ResToolsFresh(), Adk.NewSession("seq-2"), "Go", Adk.DefaultConfig());
+    Assert(!result.Ok);
+    AssertEq(result.Code, "Boom");
+    AssertEq(result.Text, "First");
+    AssertEq(model.Next, 2);
+    AssertEq(result.Steps, 2);
+    AssertEq(result.Events.Get(result.Events.Len() - 1).Kind, "error");
+    AssertEq(result.Events.Get(result.Events.Len() - 1).Code, "Boom");
+    const empty: List<Adk.Agent> = List.New();
+    const emptyResult = Adk.RunSequential(empty, model, ResToolsFresh(), Adk.NewSession("seq-3"), "Go", Adk.DefaultConfig());
+    Assert(!emptyResult.Ok);
+    AssertEq(emptyResult.Code, "EmptyWorkflow");
+    AssertEq(emptyResult.Events.Len(), 1);
+    AssertEq(emptyResult.Events.Get(0).Kind, "error");
+}
+
+// ---------------------------------------------------------------- HTTP model adapter tests
+
+@Test
+fn OpenAiClientPostsAndParsesResponse() {
+    const http = new ResHttp { Ok: true, Status: 200, Code: "", Body: ResTextReply("Hello", 3, 2), Bodies: List.New(), Next: 0, Posts: 0, SeenUrl: "", SeenBody: "", SeenAuth: "" };
+    const client = new Adk.OpenAiClient { Transport: http, Url: "https://api.example.invalid/v1/chat/completions", ApiKey: "sk-test", MaxResponseBytes: 65536 };
+    const response = client.Generate(r#"{"model":"m"}"#, new Adk.NoSink {});
+    Assert(response.Ok);
+    AssertEq(response.Content, "Hello");
+    AssertEq(http.Posts, 1);
+    AssertEq(http.SeenAuth, "Bearer sk-test");
+    AssertEq(http.SeenUrl, "https://api.example.invalid/v1/chat/completions");
+    AssertEq(http.SeenBody, r#"{"model":"m"}"#);
+    const httpNoKey = new ResHttp { Ok: true, Status: 200, Code: "", Body: ResTextReply("Hello", 3, 2), Bodies: List.New(), Next: 0, Posts: 0, SeenUrl: "", SeenBody: "", SeenAuth: "" };
+    const noKeyClient = new Adk.OpenAiClient { Transport: httpNoKey, Url: "https://api.example.invalid/v1/chat/completions", ApiKey: "", MaxResponseBytes: 65536 };
+    Assert(noKeyClient.Generate("x", new Adk.NoSink {}).Ok);
+    AssertEq(httpNoKey.SeenAuth, "");
+}
+
+@Test
+fn OpenAiClientMapsStatusesAndTransportFailures() {
+    const url = "https://api.example.invalid/v1/chat/completions";
+    const body = ResTextReply("Hello", 3, 2);
+    AssertEq(ClientCode(200, true, "", body, "sk-test", 65536, url), "OK");
+    AssertEq(ClientCode(429, true, "", body, "sk-test", 65536, url), "RateLimit");
+    AssertEq(ClientCode(500, true, "", body, "sk-test", 65536, url), "ServerError");
+    AssertEq(ClientCode(503, true, "", body, "sk-test", 65536, url), "ServerError");
+    AssertEq(ClientCode(404, true, "", body, "sk-test", 65536, url), "HttpError");
+    AssertEq(ClientCode(400, true, "", body, "sk-test", 65536, url), "HttpError");
+    AssertEq(ClientCode(0, false, "", "", "sk-test", 65536, url), "TransportError");
+    AssertEq(ClientCode(0, false, "Timeout", "", "sk-test", 65536, url), "Timeout");
+    AssertEq(ClientCode(200, true, "", body, "bad\nkey", 65536, url), "InvalidApiKey");
+    AssertEq(ClientCode(200, true, "", body, "sk-test", 65536, ""), "InvalidEndpointUrl");
+    AssertEq(ClientCode(200, true, "", body, "sk-test", 10, url), "ResponseTooLarge");
+    const invalidBody = ClientCode(200, true, "", "not json", "sk-test", 65536, url);
+    Assert(invalidBody != "OK");
+}
+
+@Test
+fn OpenAiClientRunsToolLoopEndToEnd() {
+    const bodies: List<string> = List.New();
+    bodies.Push(ResCallReply("call_1", "echo", r#"{"text":"hi"}"#));
+    bodies.Push(ResTextReply("42", 5, 3));
+    const http = new ResHttp { Ok: true, Status: 200, Code: "", Body: "", Bodies: bodies, Next: 0, Posts: 0, SeenUrl: "", SeenBody: "", SeenAuth: "" };
+    const client = new Adk.OpenAiClient { Transport: http, Url: "https://api.example.invalid/v1/chat/completions", ApiKey: "sk-test", MaxResponseBytes: 65536 };
+    const tools = ResToolsFresh();
+    const session = Adk.NewSession("http-1");
+    const result = Adk.Run(Adk.NewAgent("assistant", "provider/model", ""), client, tools, session, "hi", Adk.DefaultConfig());
+    Assert(result.Ok);
+    AssertEq(result.Text, "42");
+    AssertEq(tools.Calls, 1);
+    AssertEq(http.Posts, 2);
+    AssertEq(result.TotalTokens, 12 + 8);
+    AssertEq(session.Messages.Len(), 4);
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[2].content")), "ok");
+}
+
+// ---------------------------------------------------------------- telemetry and session tests
+
+@Test
+fn TelemetryJsonAndSessionClone() {
+    const replies: List<string> = List.New();
+    replies.Push(ResTextReply("Hello", 12, 5));
+    const session = Adk.NewSession("tel-1");
+    const result = Adk.Run(Adk.NewAgent("assistant", "provider/model", ""), ResReplies(replies), ResToolsFresh(), session, "hi", Adk.DefaultConfig());
+    Assert(result.Ok);
+    Assert(result.DurationMs >= 0);
+    AssertEq(result.FinishReason, "stop");
+    const parsed = Json.Parse(Adk.ResultJson(result));
+    Assert(Json.AsBool(Json.Get(parsed, "ok")));
+    AssertEq(Json.AsString(Json.Get(parsed, "text")), "Hello");
+    AssertEq(Json.AsString(Json.Get(parsed, "finishReason")), "stop");
+    AssertEq(Json.AsI64(Json.Get(parsed, "steps")), 1);
+    AssertEq(Json.AsI64(Json.Get(parsed, "totalTokens")), 17);
+    AssertEq(Json.Len(Json.Get(parsed, "events")), 1);
+    AssertEq(Json.AsString(Json.Get(parsed, "events[0].kind")), "final");
+    const eventParsed = Json.Parse(Adk.EventJson(result.Events.Get(0)));
+    AssertEq(Json.AsString(Json.Get(eventParsed, "kind")), "final");
+    AssertEq(Json.AsString(Json.Get(eventParsed, "name")), "assistant");
+    Assert(Json.AsBool(Json.Get(eventParsed, "ok")));
+    const clone = Adk.CloneSession(session);
+    Assert(clone.Ok);
+    AssertEq(Adk.SaveSession(clone.Session), Adk.SaveSession(session));
+    clone.Session.AddMessage("user", "extra");
+    AssertEq(session.Messages.Len(), 2);
+    AssertEq(clone.Session.Messages.Len(), 3);
+}
+
+@Test
+fn SessionCarriesVersionAndRejectsUnknownVersion() {
+    const session = Adk.NewSession("ver-1");
+    session.AddMessage("user", "hi");
+    const saved = Adk.SaveSession(session);
+    AssertEq(Json.AsI64(Json.Get(Json.Parse(saved), "version")), 1);
+    const reloaded = Adk.LoadSession(saved);
+    Assert(reloaded.Ok);
+    AssertEq(reloaded.Session.Id, "ver-1");
+    const bad = Adk.LoadSession(r#"{"version":2,"id":"x","messages":[],"state":{}}"#);
+    Assert(!bad.Ok);
+    AssertEq(bad.Code, "UnsupportedSessionVersion");
+}

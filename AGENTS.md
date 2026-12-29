@@ -4,6 +4,9 @@
 - Follow Wang canonical `const` / `var`, `@Test`, PascalCase names and exact import paths where the current compiler supports them.
 - Prefer local incremental checks; reuse the configured shared dependency cache. Keep logs, temporary fixtures and generated build data out of commits.
 - Update the skill when public APIs, failure semantics, dependencies, or verification commands change.
+- Every `pub fn` in `src/Lib.wang` needs a `// @api <English> | <中文>` comment line directly above it; `wang run tools/GenerateApi.wang` regenerates `docs/API.html` from those.
+- Wang ownership: interface/class parameters cannot be stored into fields or containers (`E_BORROW_ESCAPE`); pass `Model`/`Toolset`/`TextSink`/`Policy` as parameters, and construct `OpenAiClient.Transport` from an owned value at the call site.
+- In `wang test`, `Time.NowMs()` does not advance across `Time.SleepMs`; test backoff via `RetryDelayMs` instead of wall-clock duration.
 - Library code performs no network I/O, logs no prompts/tool results/credentials and stores no API keys. Keep the core transport-agnostic.
 
 <!-- wang-cwang-policy:v2 -->

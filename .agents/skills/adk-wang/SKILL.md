@@ -1,6 +1,6 @@
 ---
 name: adk-wang
-description: "Build and run bounded Wang agents: tools, sessions and tool-calling loops over wang-ai."
+description: "Build and run bounded Wang agents: tools, sessions, schema/policy guards, retries, budgets, streaming assembly, HTTP model adapter and sequential workflows over wang-ai."
 ---
 
 <!-- wang-library-agent-skill:v1 -->
@@ -8,7 +8,7 @@ description: "Build and run bounded Wang agents: tools, sessions and tool-callin
 
 Use the exact package API, not a guessed standard-library equivalent.
 
-- Package: `adk-wang`, manifest version `0.1.0`, entry `src/Lib.wang`.
+- Package: `adk-wang`, manifest version `0.2.0`, entry `src/Lib.wang`.
 - Dependency: `ai` (`wang-ai`, branch `main`), pinned in `wang.lock`. The package also relies on builtin `jsonwire` and `utf8` for bounded JSON validation.
 - Read `wang.toml`, `src/Lib.wang`, `README.md` and `docs/API.html` before implementing a consumer; exact signatures and limits live there. Relative imports are case-sensitive.
 - For a new consumer, add both dependencies: `ai = { git = "https://github.com/neko233-com/wang-ai", branch = "main" }` and `adk = { git = "https://github.com/neko233-com/adk-wang", branch = "main" }`. Import with `import adk;` and keep the resolved lock.
@@ -16,24 +16,30 @@ Use the exact package API, not a guessed standard-library equivalent.
 
 ## Choose the API
 
-- Create: `NewAgent(name, model, instruction)`, `DefaultConfig()`, `NewSession(id)`.
+- Create: `NewAgent(name, model, instruction)`, `DefaultConfig()`, `DefaultRetryPolicy()`, `NewSession(id)`.
 - Tool declarations: `NewToolSpec(name, description, parametersJson)` then `BuildSchemas(specs).Json`; expose from `Toolset.Schemas()`.
-- Dispatch: implement `Toolset.Call(name, argumentsJson) -> ToolResult`. Only declared names with bounded JSON-object arguments reach it.
+- Dispatch: implement `Toolset.Call(name, argumentsJson) -> ToolResult`. Only declared names with bounded JSON-object arguments that pass the schema subset (`type`, `nullable`, `enum`, `required`, `properties`, `additionalProperties: false`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `minimum`, `maximum`) reach it.
 - Run: `Run(agent, model, tools, session, userMessage, config)` for a new user turn, `Loop(...)` on existing history, `RunStream(...)`/`LoopStream(...)` with a `TextSink` to receive text deltas.
-- Model adapter: implement `Model.Generate(bodyJson, sink) -> ai.ChatResponse`. Build requests are created by `ai.BuildChat`; parse responses with `ai.ParseChatResponse(body, maxBytes)` or assemble SSE tool calls with `ai.NewToolAssembler`.
-- State: `SetState`/`GetState` (JSON text by literal key), `SaveSession`/`LoadSession` for turn-boundary persistence.
+- Guards: `RunGuarded`, `LoopGuarded`, `RunStreamGuarded`, `LoopStreamGuarded` take a `Policy` (`CheckModel(bodyJson)`, `CheckTool(name, argumentsJson)` returning `PolicyDecision { Allow, Code }`). Model denial aborts with the policy code (`ModelDenied` fallback); tool denial becomes `"Error: <code or ToolDenied>"` and the loop continues.
+- Resilience: `RunConfig.Retry` (`MaxAttempts` 1–8, `BaseDelayMs`, `MaxDelayMs`, `RetryMode` `"none"|"transient"|"list"|"all"`, `RetryCodes` CSV) retries `Model.Generate` failures only, records `"retry"` events, sleeps `RetryDelayMs(policy, attempt)`; `MaxTotalTokens`, `MaxToolCalls`, `MaxContextMessages` bound tokens, handler invocations and per-request context (trims oldest complete user turns from the request only).
+- Streaming: `NewStreamAssembler(...)`/`DefaultStreamAssembler()`, `FeedAssembler(state, chunk, sink)`, `FinishAssembler(state)` produce a validated `ai.ChatResponse` with assembled `tool_calls`; use inside a `Model` adapter.
+- Model adapters: implement `Model.Generate(bodyJson, sink) -> ai.ChatResponse`, or use `new OpenAiClient { Transport: ..., Url: ..., ApiKey: ..., MaxResponseBytes: ... }` with a caller-supplied `HttpTransport.Post(url, headers, body) -> HttpReply`. Construction must pass an owned transport value (not a function parameter).
+- Multi-agent: `RunSequential(agents, model, tools, session, input, config)` runs 1–32 agents in order on one session, feeding each stage the previous final text.
+- State/persistence: `SetState`/`GetState` (JSON text by literal key), `SaveSession`/`LoadSession`/`CloneSession` (versioned JSON, `"version": 1`).
+- Telemetry: `RunResult` carries `FinishReason`/`DurationMs`; `EventJson(event)` and `ResultJson(result)` render JSON (content included — caller redacts).
 
 ## Boundaries
 
-- No network, credentials, logging or automatic authorization. A `Toolset` registration is the allowlist: declare only actions the caller may execute.
-- Defaults: 8 model calls, 1024 completion tokens, 512 KiB request, 1 MiB response, 64 KiB argument budget, 64 KiB tool output. `MaxSteps` 1–64; tools ≤ 64; names `[A-Za-z0-9_-]{1,64}`; unique.
-- Tool errors (invalid arguments, unknown tool, handler failure, oversized output) become `"Error: <code>"` tool messages and failed tool events; the loop continues so the model can recover. `MaxStepsExceeded`, model failures and non-stop finishes abort the run with `Ok: false` and all events so far.
-- Not included: provider-specific options, retries, parallel tool execution, multi-agent composition, tokenizers/pricing.
-- Wang ownership: do not store a handler/interface parameter into a field or container; pass `Model`/`Toolset`/`TextSink` as function or method parameters.
+- Core performs no network, credentials, logging or automatic authorization. `OpenAiClient` only calls the injected `HttpTransport`; a `Toolset` registration is the allowlist, with `Policy` as an optional veto.
+- Defaults: 8 model steps, 1024 completion tokens, 512 KiB request, 1 MiB response, 64 KiB argument budget, 64 KiB tool output, unlimited tokens, 128 tool calls, 200 context messages, single-attempt retry. `MaxSteps` 1–64; tools ≤ 64; names `[A-Za-z0-9_-]{1,64}`; unique.
+- Dispatch order: bounded JSON object → declared name → schema validation (`SchemaValidationFailed`) → policy (`Policy.CheckTool`) → tool-call budget (`ToolCallBudgetExceeded`) → `Toolset.Call`. Tool errors become `"Error: <code>"` tool messages and failed tool events; the loop continues so the model can recover. `MaxStepsExceeded`, `TokenBudgetExceeded`, `ToolCallBudgetExceeded`, exhausted model failures and non-stop finishes abort with `Ok: false` and all events so far.
+- Not included: provider-specific options, parallel tool execution, tokenizers/pricing, async schedulers.
+- Wang ownership: do not store a handler/interface parameter into a field or container; pass `Model`/`Toolset`/`TextSink`/`Policy` as function or method parameters.
+- Test-host note: in `wang test`, `Time.NowMs()` does not advance across `Time.SleepMs`; assert backoff via `RetryDelayMs` rather than wall-clock durations.
 
 ## Local validation
 
-- Start with `wang check .`; run only the affected existing test group(s): `tests/Adk.test.wang`, `tests/Session.test.wang`.
-- Example from repo root: `wang test tests/Adk.test.wang --strict -j 1` and `wang test tests/Adk.test.wang --strict --native -j 1` (likewise for `tests/Session.test.wang`).
-- Run `wang run examples/OfflineDemo.wang`; regenerate public function docs with `wang run tools/GenerateApi.wang`.
-- All fixtures are offline synthetic models/toolsets. Never claim real provider, TLS or network acceptance beyond actual evidence.
+- Start with `wang check .`; run only the affected existing test group(s): `tests/Adk.test.wang`, `tests/Session.test.wang`, `tests/Streaming.test.wang`, `tests/Resilience.test.wang`.
+- Example from repo root: `wang test tests/Resilience.test.wang --strict -j 1` and `wang test tests/Resilience.test.wang --strict --native -j 1` (likewise for the other groups).
+- Run `wang run examples/OfflineDemo.wang`; regenerate public function docs with `wang run tools/GenerateApi.wang` (every `pub fn` needs a `// @api <English> | <中文>` comment line directly above it); run `wang format .` before committing.
+- All fixtures are offline synthetic models/toolsets/HTTP transports. Never claim real provider, TLS or network acceptance beyond actual evidence.

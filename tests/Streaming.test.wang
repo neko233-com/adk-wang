@@ -1,0 +1,180 @@
+import "../src/Lib.wang" as Adk;
+import ai;
+
+class StreamCaptureSink implements Adk.TextSink {
+    Text: string;
+    fn OnDelta(text: string) { self.Text = self.Text + text; }
+}
+
+class StreamAddTools implements Adk.Toolset {
+    Calls: int32;
+    fn Schemas() -> string {
+        const specs: List<Adk.ToolSpec> = List.New();
+        specs.Push(Adk.NewToolSpec("add", "Add two integers", r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"]}"#));
+        return Adk.BuildSchemas(specs).Json;
+    }
+    fn Call(name: string, argumentsJson: string) -> Adk.ToolResult {
+        self.Calls += 1;
+        if (name == "add") {
+            const args = Json.Parse(argumentsJson);
+            const sum = Json.AsI64(Json.Get(args, "a")) + Json.AsI64(Json.Get(args, "b"));
+            return new Adk.ToolResult { Ok: true, Content: ToString(sum), Error: "" };
+        }
+        return new Adk.ToolResult { Ok: false, Content: "", Error: "UnknownTool" };
+    }
+}
+
+// Model adapter over SSE payloads: feeds one-byte chunks through adk.StreamAssembler.
+class SseModel implements Adk.Model {
+    Payloads: List<string>;
+    Next: int32;
+    fn Generate(bodyJson: string, sink: Adk.TextSink) -> ai.ChatResponse {
+        if (self.Next >= self.Payloads.Len()) {
+            return new ai.ChatResponse { Ok: false, Code: "NoMoreReplies", Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() };
+        }
+        const payload = self.Payloads.Get(self.Next).AsBytes();
+        self.Next += 1;
+        const assembler = Adk.DefaultStreamAssembler();
+        var i: int32 = 0;
+        while (i < payload.Len()) {
+            if (!Adk.FeedAssembler(assembler, payload.Slice(i, i + 1), sink)) {
+                const failed = Adk.FinishAssembler(assembler);
+                return AdkStreamFailure(failed.Code);
+            }
+            i += 1;
+        }
+        const result = Adk.FinishAssembler(assembler);
+        if (!result.Ok) { return AdkStreamFailure(result.Code); }
+        return result.Response;
+    }
+}
+
+fn AdkStreamFailure(code: string) -> ai.ChatResponse {
+    return new ai.ChatResponse { Ok: false, Code: code, Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() };
+}
+
+fn StreamSse(obj: string) -> string { return "data: " + obj + "\n\n"; }
+
+fn StreamTextPayload() -> string {
+    return ": ping\n\n" + StreamSse(r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"},"finish_reason":null}]}"#) + StreamSse(r#"{"choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":null}]}"#) + StreamSse(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#) + StreamSse(r#"{"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11}}"#) + "data: [DONE]\n\n";
+}
+
+fn StreamToolPayload() -> string {
+    return StreamSse(r#"{"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"add","arguments":"{\"a\":"}}]},"finish_reason":null}]}"#) + StreamSse(r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1,\"b\":2}"}}]},"finish_reason":"tool_calls"}]}"#) + StreamSse(r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}"#) + "data: [DONE]\n\n";
+}
+
+fn StreamFinalPayload() -> string {
+    return StreamSse(r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"Done"},"finish_reason":"stop"}]}"#) + "data: [DONE]\n\n";
+}
+
+fn StreamBadArgsPayload() -> string {
+    return StreamSse(r#"{"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"add","arguments":"[]"}}]},"finish_reason":"tool_calls"}]}"#) + "data: [DONE]\n\n";
+}
+
+@Test
+fn AssemblesTextStreamFromSingleBytes() {
+    const assembler = Adk.DefaultStreamAssembler();
+    const sink = new StreamCaptureSink { Text: "" };
+    const payload = StreamTextPayload().AsBytes();
+    var i: int32 = 0;
+    while (i < payload.Len()) {
+        Assert(Adk.FeedAssembler(assembler, payload.Slice(i, i + 1), sink));
+        i += 1;
+    }
+    AssertEq(sink.Text, "Hello");
+    const result = Adk.FinishAssembler(assembler);
+    Assert(result.Ok);
+    Assert(result.Response.Ok);
+    AssertEq(result.Response.Content, "Hello");
+    AssertEq(result.Response.FinishReason, "stop");
+    AssertEq(Json.Len(result.Response.ToolCalls), 0);
+    AssertEq(Json.AsI64(Json.Get(result.Response.Usage, "total_tokens")), 11);
+    Assert(!Adk.FeedAssembler(assembler, "data: [DONE]\n\n".AsBytes(), sink));
+    Assert(!Adk.FinishAssembler(assembler).Ok);
+}
+
+@Test
+fn AssemblesToolCallStreamFromSingleBytes() {
+    const assembler = Adk.DefaultStreamAssembler();
+    const sink = new StreamCaptureSink { Text: "" };
+    const payload = StreamToolPayload().AsBytes();
+    var i: int32 = 0;
+    while (i < payload.Len()) {
+        Assert(Adk.FeedAssembler(assembler, payload.Slice(i, i + 1), sink));
+        i += 1;
+    }
+    AssertEq(sink.Text, "");
+    const result = Adk.FinishAssembler(assembler);
+    Assert(result.Ok);
+    AssertEq(result.Response.FinishReason, "tool_calls");
+    AssertEq(result.Response.Content, "");
+    AssertEq(Json.Len(result.Response.ToolCalls), 1);
+    AssertEq(Json.AsString(Json.Get(result.Response.ToolCalls, "[0].id")), "call_1");
+    AssertEq(Json.AsString(Json.Get(result.Response.ToolCalls, "[0].type")), "function");
+    AssertEq(Json.AsString(Json.Get(result.Response.ToolCalls, "[0].function.name")), "add");
+    AssertEq(Json.AsString(Json.Get(result.Response.ToolCalls, "[0].function.arguments")), r#"{"a":1,"b":2}"#);
+    AssertEq(Json.AsI64(Json.Get(result.Response.Usage, "total_tokens")), 10);
+}
+
+@Test
+fn RejectsTruncatedStream() {
+    const assembler = Adk.DefaultStreamAssembler();
+    const sink = new StreamCaptureSink { Text: "" };
+    const payload = StreamTextPayload().AsBytes();
+    var i: int32 = 0;
+    while (i < payload.Len() - 2) {
+        Assert(Adk.FeedAssembler(assembler, payload.Slice(i, i + 1), sink));
+        i += 1;
+    }
+    const result = Adk.FinishAssembler(assembler);
+    Assert(!result.Ok);
+    Assert(result.Code != "");
+    Assert(!result.Response.Ok);
+}
+
+@Test
+fn RejectsInvalidToolArgumentsInStream() {
+    const assembler = Adk.DefaultStreamAssembler();
+    const sink = new StreamCaptureSink { Text: "" };
+    const payload = StreamBadArgsPayload().AsBytes();
+    var i: int32 = 0;
+    while (i < payload.Len()) {
+        Assert(Adk.FeedAssembler(assembler, payload.Slice(i, i + 1), sink));
+        i += 1;
+    }
+    const result = Adk.FinishAssembler(assembler);
+    Assert(!result.Ok);
+    AssertEq(result.Code, "InvalidCompletedToolCall");
+    AssertEq(Json.Len(result.Response.ToolCalls), 0);
+}
+
+@Test
+fn RejectsInvalidAssemblerLimits() {
+    const assembler = Adk.NewStreamAssembler(1, 1, 1, 1, 1, 1);
+    Assert(!assembler.Valid);
+    Assert(assembler.Error != "");
+    const sink = new StreamCaptureSink { Text: "" };
+    Assert(!Adk.FeedAssembler(assembler, "x".AsBytes(), sink));
+    Assert(!Adk.FinishAssembler(assembler).Ok);
+}
+
+@Test
+fn StreamingModelDrivesFullToolLoop() {
+    const payloads: List<string> = List.New();
+    payloads.Push(StreamToolPayload());
+    payloads.Push(StreamFinalPayload());
+    const model = new SseModel { Payloads: payloads, Next: 0 };
+    const tools = new StreamAddTools { Calls: 0 };
+    const sink = new StreamCaptureSink { Text: "" };
+    const session = Adk.NewSession("stream-1");
+    const agent = Adk.NewAgent("assistant", "provider/model", "");
+    const result = Adk.RunStream(agent, model, tools, session, "1+2?", Adk.DefaultConfig(), sink);
+    Assert(result.Ok);
+    AssertEq(result.Text, "Done");
+    AssertEq(sink.Text, "Done");
+    AssertEq(tools.Calls, 1);
+    AssertEq(result.Steps, 2);
+    AssertEq(result.TotalTokens, 10);
+    AssertEq(session.Messages.Len(), 4);
+    AssertEq(Json.AsString(Json.Get(session.Messages, "[2].content")), "3");
+}

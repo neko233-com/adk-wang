@@ -2,12 +2,17 @@
 
 English | [简体中文](README-CN.md) | [Generated API](docs/API.html)
 
-A small, bounded Agent Development Kit (ADK) in Wang, layered on
+A bounded, production-oriented Agent Development Kit (ADK) in Wang, layered on
 [wang-ai](https://github.com/neko233-com/wang-ai). It wires the Chat
 Completions protocol into a runnable tool-calling loop with agents, tool
-declarations, session history/state and event traces. It performs no network
-I/O, stores no API keys and logs nothing: callers inject a `Model` and a
-`Toolset`.
+declarations, JSON-Schema-guarded arguments, policy hooks, retries with capped
+backoff, token/tool/context budgets, SSE stream assembly, an OpenAI-compatible
+HTTP adapter and sequential multi-agent workflows.
+
+The core library performs no network I/O, stores no API keys and logs nothing:
+callers inject `Model`, `Toolset`, `TextSink` and (optionally) `Policy`. The
+only networked piece is the `OpenAiClient` adapter, and it only calls a
+caller-supplied `HttpTransport`.
 
 ## Dependency
 
@@ -27,21 +32,10 @@ See [`examples/OfflineDemo.wang`](examples/OfflineDemo.wang) for a complete,
 runnable scripted example.
 
 ```wang
-// Implement one Model over your trusted HTTPS transport.
-class OpenAiModel implements adk.Model {
-    // Your concrete transport, endpoint and authorization fields.
-    fn Generate(bodyJson: string, sink: adk.TextSink) -> ai.ChatResponse {
-        // POST bodyJson to a Chat Completions endpoint, then validate the body
-        // with ai.ParseChatResponse(body, 1048576) (or assemble SSE tool calls
-        // with ai.NewToolAssembler and return a validated ai.ChatResponse).
-    }
-}
-
-// Implement one Toolset: declare schemas and dispatch by tool name.
 class Tools implements adk.Toolset {
     fn Schemas() -> string {
         const specs: List<adk.ToolSpec> = List.New();
-        specs.Push(adk.NewToolSpec("add", "Add two integers", r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}}}"#));
+        specs.Push(adk.NewToolSpec("add", "Add two integers", r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"],"additionalProperties":false}"#));
         return adk.BuildSchemas(specs).Json;
     }
     fn Call(name: string, argumentsJson: string) -> adk.ToolResult {
@@ -56,11 +50,32 @@ class Tools implements adk.Toolset {
 
 fn main() {
     const agent = adk.NewAgent("assistant", "provider/model", "Use tools when needed.");
+    const config = adk.DefaultConfig();
+    config.Retry.MaxAttempts = 3; // transient failures only by default
     const session = adk.NewSession("chat-1");
-    const result = adk.Run(agent, new OpenAiModel {}, new Tools {}, session, "What is 2 + 3?", adk.DefaultConfig());
+    // model implements adk.Model (see OpenAiClient below for a ready adapter)
+    const result = adk.Run(agent, new OpenAiModel {}, new Tools {}, session, "What is 2 + 3?", config);
     Assert(result.Ok);
     Io.Println(result.Text);
 }
+```
+
+Wiring the OpenAI-compatible adapter and the SSE assembler:
+
+```wang
+// transport implements adk.HttpTransport.Post(url, headers, body) -> HttpReply
+const client = new adk.OpenAiClient {
+    Transport: new MyTransport {},
+    Url: "https://api.example.com/v1/chat/completions",
+    ApiKey: apiKey,
+    MaxResponseBytes: 1048576,
+};
+
+// For an SSE stream: feed raw chunks into the assembler, then Finish.
+const assembler = adk.DefaultStreamAssembler();
+Assert(adk.FeedAssembler(assembler, chunkBytes, sink));
+const assembled = adk.FinishAssembler(assembler);
+if (assembled.Ok) { return assembled.Response; }
 ```
 
 ## Public API
@@ -68,7 +83,8 @@ fn main() {
 | Item | Purpose |
 | --- | --- |
 | `NewAgent(name, model, instruction)` | Create an agent; `MaxSteps` 0 defers to `RunConfig.MaxSteps`. |
-| `DefaultConfig()` | 8 model calls, 1024 completion tokens, 512 KiB request, 1 MiB response, 64 KiB arguments, 64 KiB tool output. |
+| `DefaultConfig()` | 8 model steps, 1024 completion tokens, 512 KiB request, 1 MiB response, 64 KiB arguments, 64 KiB tool output, unlimited tokens, 128 tool calls, 200 context messages, single-attempt retry policy. |
+| `DefaultRetryPolicy()` / `RetryDelayMs(policy, attempt)` | Default single-attempt retry policy; capped exponential backoff helper (`min(BaseDelayMs * 2^(attempt-1), MaxDelayMs)`). |
 | `NewToolSpec(name, description, parametersJson)` | Describe a tool with a JSON Schema object text. |
 | `BuildSchemas(specs)` | Validate specs and render the bounded `tools` array; returns `Schemas { Ok, Code, Json }`. |
 | `NewSession(id)` | Create a session with JSON array `Messages` and JSON object `State`. |
@@ -76,9 +92,14 @@ fn main() {
 | `session.AddAssistantCalls(content, toolCalls)` | Append an assistant message carrying tool calls. |
 | `session.AddToolResult(callId, content)` | Append a tool message linked to a call id. |
 | `SetState` / `GetState` | Store/read a bounded JSON value by literal key (`GetState` returns JSON text or `""`). |
-| `SaveSession` / `LoadSession` | JSON round-trip of a session; loading re-validates messages through `ai.BuildChat`. |
+| `SaveSession` / `LoadSession` / `CloneSession` | Versioned JSON round-trip of a session; loading re-validates messages through `ai.BuildChat`; clone deep-copies through the validated JSON form. |
 | `Run` / `RunStream` | Append a non-empty user message, then run the bounded loop (`RunStream` forwards text deltas to a `TextSink`). |
 | `Loop` / `LoopStream` | Run the bounded loop on the existing session without adding a user message. |
+| `RunGuarded` / `LoopGuarded` / `RunStreamGuarded` / `LoopStreamGuarded` | Same as above with a `Policy` that can veto model requests or tool calls. |
+| `RunSequential(agents, model, tools, session, input, config)` | Run 1–32 agents in order on one shared session; each stage receives the previous stage's final text as its user message. |
+| `NewStreamAssembler(...)` / `DefaultStreamAssembler()` | Bounded SSE stream assembler state (event/total/event-count/call limits). |
+| `FeedAssembler(state, chunk, sink)` / `FinishAssembler(state)` | Feed raw SSE bytes (forwards validated content deltas to `sink`), then finalize into `StreamResult { Ok, Code, Response }`. |
+| `EventJson(event)` / `ResultJson(result)` | Render telemetry JSON for one event or an entire run result. |
 
 Interfaces to implement:
 
@@ -88,23 +109,44 @@ Interfaces to implement:
 - `Toolset.Schemas() -> string` — a Chat Completions `tools` JSON array, usually
   `BuildSchemas(...).Json`. Called once per run.
 - `Toolset.Call(name, argumentsJson) -> ToolResult` — executed only after the
-  runner has checked that the arguments are a bounded JSON object and that the
-  name is present in `Schemas()`.
+  runner has checked that the arguments are a bounded JSON object, that the name
+  is present in `Schemas()`, that the arguments satisfy the declared parameter
+  schema and that the policy allows the call.
 - `TextSink.OnDelta(text)` — receives model text deltas when your adapter
   streams; ADK provides `NoSink` for non-streaming runs.
+- `Policy.CheckModel(bodyJson) -> PolicyDecision` and
+  `Policy.CheckTool(name, argumentsJson) -> PolicyDecision` — return
+  `{ Allow: true/false, Code }`. A denied model request aborts the run with the
+  policy code (or `ModelDenied`); a denied tool call becomes the model-visible
+  tool message `"Error: <code or ToolDenied>"` and the loop continues.
+- `HttpTransport.Post(url, headers, body) -> HttpReply` — the only I/O surface
+  used by `OpenAiClient`; implement it over your trusted HTTPS stack.
+
+Adapter `OpenAiClient implements Model` fields: `Transport`, `Url`, `ApiKey`
+(optional; empty sends no `Authorization` header), `MaxResponseBytes`
+(1–1048576). Pass an owned transport value at construction, e.g.
+`new OpenAiClient { Transport: new MyTransport {}, ... }`. Error codes:
+`InvalidApiKey` (CR/LF/control chars or > 4096 bytes), `InvalidEndpointUrl`,
+`InvalidMaxResponseBytes`, transport `Code` or `TransportError`, `RateLimit`
+(HTTP 429), `ServerError` (≥ 500), `HttpError` (other non-2xx),
+`ResponseTooLarge`, or the `ai.ParseChatResponse` failure code.
 
 Result classes:
 
-- `RunResult { Ok, Code, Text, Steps, Events, PromptTokens, CompletionTokens, TotalTokens }`
-  — `Steps` counts model calls; token counters sum all steps of the run.
+- `RunResult { Ok, Code, Text, FinishReason, Steps, Events, PromptTokens, CompletionTokens, TotalTokens, DurationMs }`
+  — `Steps` counts logical model requests (retries do not add steps); token
+  counters sum all attempts of the run; `DurationMs` is wall-clock duration.
 - `Event { Kind, Step, Name, CallId, Ok, Content, Code }` — `Kind` is `"model"`
-  (response carrying tool calls), `"tool"` (one executed or rejected call,
-  `Name` is the tool name, `CallId` and `Content` are the model-visible result),
+  (response carrying tool calls), `"tool"` (one executed or rejected call),
+  `"retry"` (a failed attempt being retried, `Code` is the failure code),
   `"final"` (accepted final answer) or `"error"`.
 - `ToolResult { Ok, Content, Error }` — failures become the tool message
   `"Error: <code>"` so the model can recover; they do not abort the run.
 - `Session { Id, Messages, State }` — the instruction is prepended as a system
   message on every request and is never written into `Messages`.
+- `StreamAssembler { Decoder, Tools, Content, Usage, Valid, Error }` — feed
+  state; one-shot (further `Feed`/`Finish` after a terminal `Finish` fail).
+  `Finish` maps `ai.CompletedToolCall` entries into OpenAI `tool_calls` JSON.
 
 ## Contracts and limits
 
@@ -112,44 +154,89 @@ Result classes:
   enforced by `wang-ai`. This kit adds loop bounds: `MaxSteps` 1–64,
   `MaxCompletionTokens` 1–1048576, request/response budgets up to 1 MiB,
   argument budget up to 256 KiB, tool output up to 1 MiB.
+- `RunConfig` budgets: `MaxTotalTokens` (0 = unlimited; exceeding returns
+  `TokenBudgetExceeded`, the assistant reply is not stored and `Text` keeps the
+  last accepted text), `MaxToolCalls` 1–1024 (counts actual tool handler
+  invocations; excess calls in the same response get
+  `"Error: ToolCallBudgetExceeded"` tool messages so the session stays valid,
+  then the run fails with `ToolCallBudgetExceeded`), `MaxContextMessages` 1–255
+  (at most that many session messages are sent per request; the oldest whole
+  user turns are trimmed from the request only — the session is never
+  shortened — and the system instruction is additional).
+- `RetryPolicy { MaxAttempts 1–8, BaseDelayMs 0–60000, MaxDelayMs 0–60000 (≥ Base), RetryMode "none"|"transient"|"list"|"all"|"", RetryCodes CSV }`.
+  Default: 1 attempt, base 250 ms, max 4000 ms, mode `"transient"`. Transient
+  codes: `TransportError`, `TransportDown`, `Timeout`, `RateLimit`,
+  `ServerError`, `ProviderError`, `Overloaded`. Retries apply only when
+  `Model.Generate` returns `Ok: false` with a matching code; each retry records
+  a `"retry"` event and sleeps `RetryDelayMs(policy, attempt)`.
+- Parameter schema validation (after `ai.ValidateToolArguments`, before the
+  policy and the handler) supports the JSON Schema subset: `type` (string or
+  array of types; `boolean`/`integer`/`number`/`string`/`object`/`array`/`null`),
+  `nullable: true`, `enum`, `required`, `properties`,
+  `additionalProperties: false`, `items`, `minItems`, `maxItems`, `minLength` /
+  `maxLength` (Unicode scalar count), `minimum` / `maximum` (numeric), and
+  boolean schemas; nesting is capped at depth 32 and unsupported keywords are
+  ignored. Violations become `"Error: SchemaValidationFailed"` tool messages
+  with event code `SchemaValidationFailed`; the handler is not invoked and the
+  loop continues.
+- Dispatch order for each tool call: bounded JSON object → declared name →
+  schema validation → `Policy.CheckTool` → tool-call budget → `Toolset.Call`.
 - Tool names use `[A-Za-z0-9_-]{1,64}`, must be unique, at most 64 tools, and
   each `parameters` text must parse to a JSON object (≤ 64 KiB). Descriptions
   are optional and bounded to 4 KiB.
 - Only tools declared in `Schemas()` are dispatched. Calls with invalid
-  arguments (`InvalidToolArguments`), undeclared names (`UnknownTool`), failed
-  handlers (`Error`) or oversized output (`ToolOutputTooLarge`) are reported to
-  the model as error tool messages and traced as failed tool events.
+  arguments (`InvalidToolArguments`), undeclared names (`UnknownTool`), schema
+  violations (`SchemaValidationFailed`), policy denials, failed handlers
+  (`Error`) or oversized output (`ToolOutputTooLarge`) are reported to the
+  model as error tool messages and traced as failed tool events.
 - `finish_reason == "tool_calls"` appends the assistant tool-call message, runs
   every call in order (≤ 64 per response) and loops. `"stop"` returns the text.
   `"length"` and `"content_filter"` return `Code` `LengthLimit` /
   `ContentFiltered` with any partial text stored in the session.
-- Exceeding the model-call budget returns `MaxStepsExceeded` with the last
-  assistant text. A failed `Model.Generate` returns its `Code`. All failures
-  include the events recorded so far.
+- Exceeding the model-step budget returns `MaxStepsExceeded` with the last
+  assistant text. A failed `Model.Generate` returns its `Code` after retries are
+  exhausted. All failures include the events recorded so far.
 - Sessions should be persisted at turn boundaries (`SaveSession`/`LoadSession`
-  reject unresolved tool-call ids). Loading validates bounded JSON, an object
-  root, string `id`, array `messages`, object `state` and complete tool linkage.
-- Registered tools are implicitly authorized. Do not register a tool unless the
-  caller may execute the action the model requests; authorization, credentials
-  and side-effect policy stay in the `Toolset`/`Model` implementation.
-- Not included: provider-specific options, Responses API, retries, parallel
-  tool execution, multi-agent composition, tokenizers/cost estimation.
+  reject unresolved tool-call ids). `SaveSession` emits `"version": 1`; unknown
+  versions fail with `UnsupportedSessionVersion`. Loading validates bounded
+  JSON, an object root, string `id`, array `messages`, object `state` and
+  complete tool linkage.
+- `RunSequential` validates the workflow (`EmptyWorkflow`, `TooManyAgents`,
+  `EmptyUserMessage`, config codes), aggregates steps/tokens/events with step
+  offsets, keeps the last successful stage text, and stops at the first failing
+  stage with that stage's `Code`. Stages run unguarded (`Run`).
+- `RunStream` and friends only forward model-adapter deltas; streaming assembly
+  is done by `StreamAssembler`/`FeedAssembler`/`FinishAssembler` inside a
+  `Model` adapter (the runner always builds non-streaming request bodies).
+- Registered tools are implicitly authorized unless a `Policy` denies them. Do
+  not register a tool unless the caller may execute the action the model
+  requests; authorization, credentials and side-effect policy stay in the
+  `Toolset`/`Model`/`Policy` implementation.
+- Telemetry helpers (`EventJson`/`ResultJson`) include message content; redact
+  before shipping to untrusted sinks. The library itself logs nothing.
+- Not included: provider-specific options, Responses API, parallel tool
+  execution, tokenizers/cost estimation, async/concurrent schedulers.
 
 ## Local verification
 
 ```sh
 wang check .
+wang format --check .
 wang test tests/Adk.test.wang --strict -j 1
 wang test tests/Adk.test.wang --strict --native -j 1
 wang test tests/Session.test.wang --strict -j 1
 wang test tests/Session.test.wang --strict --native -j 1
+wang test tests/Streaming.test.wang --strict -j 1
+wang test tests/Streaming.test.wang --strict --native -j 1
+wang test tests/Resilience.test.wang --strict -j 1
+wang test tests/Resilience.test.wang --strict --native -j 1
 wang run examples/OfflineDemo.wang
 wang run tools/GenerateApi.wang
 ```
 
-All tests use offline synthetic fixtures (scripted models, in-memory toolsets).
-No real provider, TLS, network I/O or paid call is performed. Verified on
-Windows amd64 with Wang 1.0.10: 18 VM tests and 18 native tests passed, zero
-unsupported.
+All tests use offline synthetic fixtures (scripted models, in-memory toolsets
+and a fake HTTP transport). No real provider, TLS, network I/O or paid call is
+performed. Verified on Windows amd64 with Wang 1.0.10: 45 VM tests and 45 native
+tests passed, zero unsupported.
 
 MIT license.

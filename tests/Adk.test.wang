@@ -120,7 +120,8 @@ fn RejectsEmptyUserMessageAndBadConfig() {
     Assert(!empty.Ok);
     AssertEq(empty.Code, "EmptyUserMessage");
     AssertEq(session.Messages.Len(), 0);
-    const bad = new Adk.RunConfig { MaxSteps: 0, MaxCompletionTokens: 1024, MaxRequestBytes: 524288, MaxResponseBytes: 1048576, MaxArgumentBytes: 65536, MaxToolOutputBytes: 65536 };
+    const bad = Adk.DefaultConfig();
+    bad.MaxSteps = 0;
     const rejected = Adk.Run(agent, model, tools, session, "Hi", bad);
     Assert(!rejected.Ok);
     AssertEq(rejected.Code, "InvalidMaxSteps");
@@ -226,7 +227,8 @@ fn ToolFailureAndOversizedOutputBecomeErrorMessages() {
     const tools = new AdkMathTools { Calls: 0 };
     const agent = Adk.NewAgent("assistant", "provider/model", "");
     const session = Adk.NewSession("s1");
-    const config = new Adk.RunConfig { MaxSteps: 8, MaxCompletionTokens: 1024, MaxRequestBytes: 524288, MaxResponseBytes: 1048576, MaxArgumentBytes: 65536, MaxToolOutputBytes: 4 };
+    const config = Adk.DefaultConfig();
+    config.MaxToolOutputBytes = 4;
     const result = Adk.Run(agent, model, tools, session, "go", config);
     Assert(result.Ok);
     AssertEq(tools.Calls, 2);
