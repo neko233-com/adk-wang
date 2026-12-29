@@ -1,0 +1,45 @@
+import "../src/Lib.wang" as Adk;
+import ai;
+fn KnownUsage()->json{return Json.Parse(r#"{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}"#);}
+fn Reply(content:string,finish:string,calls:json,usage:json)->ai.ChatResponse{return new ai.ChatResponse{Ok:true,Code:"",Content:content,FinishReason:finish,ToolCalls:calls,Usage:usage};}
+fn ValidCalls()->json{return Json.Parse(r#"[{"id":"call-1","type":"function","function":{"name":"echo","arguments":"{}"}}]"#);}
+class ContractModel implements Adk.Model {
+ Mode:string; Calls:int32; Session:Adk.Session;
+ fn Generate(bodyJson:string,sink:Adk.TextSink)->ai.ChatResponse{
+  self.Calls+=1;
+  if(self.Mode=="empty"){return Reply("","stop",Json.Array(),KnownUsage());}
+  if(self.Mode=="badtool"){return Reply("","tool_calls",Json.Null(),KnownUsage());}
+  if(self.Mode=="duplicate"){return Reply("","tool_calls",Json.Parse(r#"[{"id":"call-1","type":"function","function":{"name":"echo","arguments":"{}"}},{"id":"call-1","type":"function","function":{"name":"echo","arguments":"{}"}}]"#),KnownUsage());}
+  if(self.Mode=="code"){const r=Reply("text","stop",Json.Array(),KnownUsage());r.Code="unexpected";return r;}
+  if(self.Mode=="blankfailure"){return new ai.ChatResponse{Ok:false,Code:"",Content:"",FinishReason:"",ToolCalls:Json.Array(),Usage:KnownUsage()};}
+  if(self.Mode=="invalidusage"){return Reply("text","stop",Json.Array(),Json.Parse(r#"{"prompt_tokens":3,"completion_tokens":-1,"total_tokens":5}"#));}
+  if(self.Mode=="mutate"||self.Mode=="mutatetool"){self.Session.Messages=Json.Object();if(self.Mode=="mutatetool"){return Reply("","tool_calls",ValidCalls(),KnownUsage());}return Reply("text","stop",Json.Array(),KnownUsage());}
+  if(self.Mode=="emptylength"){return Reply("","length",Json.Array(),KnownUsage());}
+  if(self.Mode=="tool"&&self.Calls==1){return Reply("","tool_calls",ValidCalls(),KnownUsage());}
+  return Reply("valid reply","stop",Json.Array(),KnownUsage());
+ }
+}
+class ContractTools implements Adk.Toolset {
+ Calls:int32;
+ fn Schemas()->string{const rows:List<Adk.ToolSpec> = List.New();rows.Push(Adk.NewToolSpec("echo","synthetic echo",r#"{"type":"object","properties":{}}"#));const built=Adk.BuildSchemas(rows);Assert(built.Ok);return built.Json;}
+ fn Call(name:string,args:string)->Adk.ToolResult{AssertEq(name,"echo");self.Calls+=1;return new Adk.ToolResult{Ok:true,Content:"tool response",Error:""};}
+}
+fn RunBad(mode:string,code:string){
+ const session=Adk.NewSession("contract");const model=new ContractModel{Mode:mode,Calls:0,Session:session};const tools=new ContractTools{Calls:0};const config=Adk.DefaultConfig();config.Retry.MaxAttempts=3;config.Retry.RetryMode="all";config.Retry.BaseDelayMs=0;config.Retry.MaxDelayMs=0;
+ const result=Adk.Run(Adk.NewAgent("agent","provider/model",""),model,tools,session,"prompt",config);
+ Assert(!result.Ok);AssertEq(result.Code,code);AssertEq(result.ModelAttempts,1);AssertEq(model.Calls,1);AssertEq(tools.Calls,0);AssertEq(result.PromptTokens,3);AssertEq(result.TotalTokens,5);AssertEq(result.Steps,1);
+ if(mode=="invalidusage"){Assert(!result.UsageComplete);AssertEq(result.CompletionTokens,0);}else{Assert(result.UsageComplete);AssertEq(result.CompletionTokens,2);}
+ if(mode=="mutate"||mode=="mutatetool"){AssertEq(Json.Type(session.Messages),"object");AssertEq(Json.Len(session.Messages),0);}else{AssertEq(Json.Len(session.Messages),1);AssertEq(Json.AsString(Json.Get(session.Messages,"[0].role")),"user");}
+}
+@Test
+fn MalformedTypedModelFailsBeforeSessionOrToolsAndNeverRetries(){
+ RunBad("empty","EmptyAssistantResponse");RunBad("badtool","InvalidToolCalls");RunBad("duplicate","InvalidToolCalls");RunBad("code","InvalidResponse");RunBad("blankfailure","InvalidModelResponse");RunBad("invalidusage","InvalidChoicesOrUsage");RunBad("mutate","SessionAppendFailed");RunBad("mutatetool","SessionAppendFailed");RunBad("emptylength","LengthLimit");
+}
+@Test
+fn ValidTextAndToolLoopUnchangedAndMalformedSessionRefused(){
+ const tools=new ContractTools{Calls:0};const session=Adk.NewSession("valid");const model=new ContractModel{Mode:"tool",Calls:0,Session:session};const config=Adk.DefaultConfig();
+ const result=Adk.Run(Adk.NewAgent("agent","provider/model",""),model,tools,session,"prompt",config);Assert(result.Ok);AssertEq(result.Text,"valid reply");AssertEq(model.Calls,2);AssertEq(tools.Calls,1);AssertEq(result.ModelAttempts,2);AssertEq(result.TotalTokens,10);AssertEq(Json.Len(session.Messages),4);AssertEq(Json.AsString(Json.Get(session.Messages,"[2].role")),"tool");
+ const plain=Adk.NewSession("plain");const plainModel=new ContractModel{Mode:"text",Calls:0,Session:plain};const plainResult=Adk.Run(Adk.NewAgent("agent","provider/model",""),plainModel,tools,plain,"prompt",config);Assert(plainResult.Ok);AssertEq(Json.Len(plain.Messages),2);AssertEq(plainResult.TotalTokens,5);
+ const invalid=Adk.NewSession("invalid");invalid.Messages=Json.Object();Assert(!invalid.AddMessage("user","x"));Assert(!invalid.AddAssistantCalls("",ValidCalls()));Assert(!invalid.AddToolResult("id","result"));
+ const invalidModel=new ContractModel{Mode:"text",Calls:0,Session:invalid};const fail=Adk.Loop(Adk.NewAgent("agent","provider/model",""),invalidModel,tools,invalid,config);Assert(!fail.Ok);AssertEq(fail.Code,"InvalidSessionMessages");AssertEq(invalidModel.Calls,0);AssertEq(Json.Len(invalid.Messages),0);
+}

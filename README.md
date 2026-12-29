@@ -308,3 +308,5 @@ MIT license.
 [Installed coroutine one-turn composition / 已安装单轮协程组合](integration/coroutine-probes/installed-consumer/README.md): actual strict WBC 8/32 concurrent in-flight, continuous refill and canonical HTTP/AI/session parsing; not full coroutine-first ADK API, TLS or production.
 
 [Completion-owner coroutine integration / 终态完成队列实测](integration/coroutine-probes/completion-owner/README.md): six actual strict WBC modes including 8/32 continuous refill, worker panic without payload and StopOnError cancel/drain; scoped fixture only.
+
+Custom `Model` replies are validated by the same typed response contract as `wang-ai` raw parsing (exact AI pin ac668ff). A successful final reply must append a nonempty assistant message; malformed calls or failed session append stop before tools/next model call, and known usage/attempts remain counted without automatic blank-code retry. Empty length/content-filter retains explicit incomplete outcome without fake success. This is a synchronous adapter contract fix, not coroutine support.

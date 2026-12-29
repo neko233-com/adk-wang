@@ -265,3 +265,5 @@ MIT 协议。
 [Installed coroutine one-turn composition / 已安装单轮协程组合](integration/coroutine-probes/installed-consumer/README.md): actual strict WBC 8/32 concurrent in-flight, continuous refill and canonical HTTP/AI/session parsing; not full coroutine-first ADK API, TLS or production.
 
 [Completion-owner coroutine integration / 终态完成队列实测](integration/coroutine-probes/completion-owner/README.md): six actual strict WBC modes including 8/32 continuous refill, worker panic without payload and StopOnError cancel/drain; scoped fixture only.
+
+自定义 `Model` 的成功应答与 `wang-ai` 原始解析共用类型化校验（AI 精确依赖 ac668ff）。最终成功必须追加非空 assistant 消息；非法工具调用或会话追加失败在调用工具/下一轮模型前停止，保留已知用量与实际调用次数，空失败码不会自动重试。此为同步适配器契约修复，不代表协程支持。

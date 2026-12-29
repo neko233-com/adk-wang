@@ -199,7 +199,7 @@ pub class Session {
     State: json;
 
     fn AddMessage(role: string, content: string) -> bool {
-        if (!ValidRole(role) || content == "") { return false; }
+        if (Json.Type(self.Messages) != "array" || !ValidRole(role) || content == "") { return false; }
         const m = Json.Object();
         Json.Put(m, "role", Json.FromString(role));
         Json.Put(m, "content", Json.FromString(content));
@@ -208,7 +208,7 @@ pub class Session {
     }
 
     fn AddAssistantCalls(content: string, toolCalls: json) -> bool {
-        if (Json.Type(toolCalls) != "array") { return false; }
+        if (Json.Type(self.Messages) != "array" || Json.Type(toolCalls) != "array") { return false; }
         const m = Json.Object();
         Json.Put(m, "role", Json.FromString("assistant"));
         if (content == "") { Json.Put(m, "content", Json.Null()); } else { Json.Put(m, "content", Json.FromString(content)); }
@@ -218,7 +218,7 @@ pub class Session {
     }
 
     fn AddToolResult(callId: string, content: string) -> bool {
-        if (callId == "") { return false; }
+        if (Json.Type(self.Messages) != "array" || callId == "") { return false; }
         const m = Json.Object();
         Json.Put(m, "role", Json.FromString("tool"));
         Json.Put(m, "tool_call_id", Json.FromString(callId));
@@ -955,6 +955,9 @@ fn ExecuteLoop(agent: Agent, model: Model, tools: Toolset, session: Session, con
     if (agentCode != "") {
         trace.Record("error", 0, agent.Name, "", false, "", agentCode);
         code = agentCode;
+    } else if (Json.Type(session.Messages) != "array") {
+        code = "InvalidSessionMessages";
+        trace.Record("error", 0, agent.Name, "", false, "", code);
     } else {
         const toolsJson = tools.Schemas();
         const toolsValid = ValidJson(toolsJson, 1048576);
@@ -993,7 +996,7 @@ fn ExecuteLoop(agent: Agent, model: Model, tools: Toolset, session: Session, con
                 var attempt: int32 = 1;
                 var response = model.Generate(request.Body, sink);
                 trace.AddUsage(response.Usage);
-                while (!response.Ok && ShouldRetry(config.Retry, response.Code, attempt)) {
+                while (!response.Ok && response.Code != "" && ShouldRetry(config.Retry, response.Code, attempt)) {
                     trace.Record("retry", trace.Steps, agent.Name, "", false, "", response.Code);
                     const delay = RetryDelayMs(config.Retry, attempt);
                     if (delay > 0) { Time.SleepMs(delay); }
@@ -1002,8 +1005,20 @@ fn ExecuteLoop(agent: Agent, model: Model, tools: Toolset, session: Session, con
                     trace.AddUsage(response.Usage);
                 }
                 if (!response.Ok) {
-                    trace.Record("error", trace.Steps, agent.Name, "", false, response.Content, response.Code);
                     code = response.Code;
+                    if (code == "") { code = "InvalidModelResponse"; }
+                    trace.Record("error", trace.Steps, agent.Name, "", false, response.Content, code);
+                    text = lastText;
+                    break;
+                }
+                // Custom Model adapters return typed data, not necessarily
+                // ParseChatResponse output. Validate the same canonical model
+                // contract before any assistant session mutation/tool dispatch.
+                // Known actual usage above remains accounted on refusal.
+                const responseCode = ai.ValidateChatResponse(response, config.MaxResponseBytes);
+                if (responseCode != "") {
+                    code = responseCode;
+                    trace.Record("error", trace.Steps, agent.Name, "", false, "", code);
                     text = lastText;
                     break;
                 }
@@ -1014,8 +1029,14 @@ fn ExecuteLoop(agent: Agent, model: Model, tools: Toolset, session: Session, con
                     break;
                 }
                 if (response.FinishReason == "tool_calls") {
+                    if (!session.AddAssistantCalls(response.Content, response.ToolCalls)) {
+                        code = "SessionAppendFailed";
+                        trace.Record("error", trace.Steps, agent.Name, "", false, "", code);
+                        text = lastText;
+                        finishReason = response.FinishReason;
+                        break;
+                    }
                     trace.Record("model", trace.Steps, agent.Name, "", true, response.Content, response.FinishReason);
-                    session.AddAssistantCalls(response.Content, response.ToolCalls);
                     const dispatchCode = DispatchTools(tools, schemas, session, response.ToolCalls, config, trace, policy);
                     if (dispatchCode != "") {
                         trace.Record("error", trace.Steps, agent.Name, "", false, "", dispatchCode);
@@ -1026,9 +1047,23 @@ fn ExecuteLoop(agent: Agent, model: Model, tools: Toolset, session: Session, con
                     }
                     continue;
                 }
-                if (response.Content != "") { lastText = response.Content; }
-                session.AddMessage("assistant", response.Content);
                 finishReason = response.FinishReason;
+                if (response.Content != "") {
+                    if (!session.AddMessage("assistant", response.Content)) {
+                        code = "SessionAppendFailed";
+                        trace.Record("error", trace.Steps, agent.Name, "", false, "", code);
+                        text = lastText;
+                        break;
+                    }
+                    lastText = response.Content;
+                } else if (finishReason == "stop") {
+                    // The session contract requires a real assistant message;
+                    // a typed empty final reply must not claim a completed turn.
+                    code = "EmptyAssistantResponse";
+                    trace.Record("error", trace.Steps, agent.Name, "", false, "", code);
+                    text = lastText;
+                    break;
+                }
                 if (response.FinishReason != "stop") {
                     var detail = "IncompleteResponse";
                     if (response.FinishReason == "length") { detail = "LengthLimit"; }
