@@ -97,6 +97,9 @@ if (assembled.Ok) { return assembled.Response; }
 | `Loop` / `LoopStream` | Run the bounded loop on the existing session without adding a user message. |
 | `RunGuarded` / `LoopGuarded` / `RunStreamGuarded` / `LoopStreamGuarded` | Same as above with a `Policy` that can veto model requests or tool calls. |
 | `RunSequential(agents, model, tools, session, input, config)` | Run 1–32 agents in order on one shared session; each stage receives the previous stage's final text as its user message. |
+| `NewParallelTask(agent, input, sessionId)` | Create a batch task; an empty `sessionId` defaults to `agent-<index>`. |
+| `DefaultParallelConfig()` | Parallel batch limits: `MaxAgents` 128 (configurable 1–1,000,000), `StopOnError` false, `KeepEvents` true. |
+| `RunParallel(tasks, model, tools, config, parallel)` / `RunParallelGuarded(..., policy)` | Run a bounded batch of independent agents, each on its own fresh session; returns `ParallelResult` with per-agent `AgentOutcome` entries. |
 | `NewStreamAssembler(...)` / `DefaultStreamAssembler()` | Bounded SSE stream assembler state (event/total/event-count/call limits). |
 | `FeedAssembler(state, chunk, sink)` / `FinishAssembler(state)` | Feed raw SSE bytes (forwards validated content deltas to `sink`), then finalize into `StreamResult { Ok, Code, Response }`. |
 | `EventJson(event)` / `ResultJson(result)` | Render telemetry JSON for one event or an entire run result. |
@@ -147,6 +150,9 @@ Result classes:
 - `StreamAssembler { Decoder, Tools, Content, Usage, Valid, Error }` — feed
   state; one-shot (further `Feed`/`Finish` after a terminal `Finish` fail).
   `Finish` maps `ai.CompletedToolCall` entries into OpenAI `tool_calls` JSON.
+- `ParallelTask { Agent, Input, SessionId }`, `ParallelConfig { MaxAgents, StopOnError, KeepEvents }`,
+  `AgentOutcome { Index, SessionId, Ok, Code, Text, FinishReason, Steps, PromptTokens, CompletionTokens, TotalTokens, DurationMs, Events }`,
+  `ParallelResult { Ok, Code, Total, Succeeded, Failed, Skipped, Steps, PromptTokens, CompletionTokens, TotalTokens, DurationMs, Outcomes }`.
 
 ## Contracts and limits
 
@@ -212,10 +218,27 @@ Result classes:
   not register a tool unless the caller may execute the action the model
   requests; authorization, credentials and side-effect policy stay in the
   `Toolset`/`Model`/`Policy` implementation.
+- `RunParallel` validates `MaxAgents` 1–1,000,000 (`InvalidMaxAgents`),
+  task count ≤ `MaxAgents` (`TooManyAgents`) and the run config; rejected
+  batches execute nothing and report `Skipped = Total`. Every task runs on a
+  fresh session (`sessionId` or `agent-<index>`) with the given `Policy`.
+  `StopOnError: false` (default) runs all tasks and records failures per
+  outcome; `StopOnError: true` stops at the first failure and marks the rest
+  `Skipped`. `Ok` is true only when `Failed == 0`; `Code` is the first failure
+  code. `KeepEvents: false` drops per-outcome events to bound memory while
+  keeping aggregated steps/tokens. An empty batch is a successful no-op.
+- Execution semantics: in Wang 1.0.10 the checker rejects capturing class and
+  interface values (including `Model`/`Toolset`) into `Task.Launch` or
+  `wang func` (`E_TASK_CAPTURE_UNSAFE`), so `RunParallel` currently executes
+  the batch sequentially on the calling thread. The batch API, caps and result
+  contract are complete and parallel-ready, but it does not deliver
+  multi-threaded throughput or 1,000,000 concurrent threads; memory scales with
+  the tasks list and retained outcomes.
 - Telemetry helpers (`EventJson`/`ResultJson`) include message content; redact
   before shipping to untrusted sinks. The library itself logs nothing.
 - Not included: provider-specific options, Responses API, parallel tool
-  execution, tokenizers/cost estimation, async/concurrent schedulers.
+  execution, tokenizers/cost estimation, async/concurrent schedulers, true
+  multi-threaded execution of injected `Model`/`Toolset` handlers.
 
 ## Local verification
 
@@ -230,13 +253,15 @@ wang test tests/Streaming.test.wang --strict -j 1
 wang test tests/Streaming.test.wang --strict --native -j 1
 wang test tests/Resilience.test.wang --strict -j 1
 wang test tests/Resilience.test.wang --strict --native -j 1
+wang test tests/Parallel.test.wang --strict -j 1
+wang test tests/Parallel.test.wang --strict --native -j 1
 wang run examples/OfflineDemo.wang
 wang run tools/GenerateApi.wang
 ```
 
 All tests use offline synthetic fixtures (scripted models, in-memory toolsets
 and a fake HTTP transport). No real provider, TLS, network I/O or paid call is
-performed. Verified on Windows amd64 with Wang 1.0.10: 45 VM tests and 45 native
+performed. Verified on Windows amd64 with Wang 1.0.10: 53 VM tests and 53 native
 tests passed, zero unsupported.
 
 MIT license.

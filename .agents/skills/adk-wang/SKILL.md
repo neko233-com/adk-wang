@@ -8,7 +8,7 @@ description: "Build and run bounded Wang agents: tools, sessions, schema/policy 
 
 Use the exact package API, not a guessed standard-library equivalent.
 
-- Package: `adk-wang`, manifest version `0.2.0`, entry `src/Lib.wang`.
+- Package: `adk-wang`, manifest version `0.1.1`, entry `src/Lib.wang`.
 - Dependency: `ai` (`wang-ai`, branch `main`), pinned in `wang.lock`. The package also relies on builtin `jsonwire` and `utf8` for bounded JSON validation.
 - Read `wang.toml`, `src/Lib.wang`, `README.md` and `docs/API.html` before implementing a consumer; exact signatures and limits live there. Relative imports are case-sensitive.
 - For a new consumer, add both dependencies: `ai = { git = "https://github.com/neko233-com/wang-ai", branch = "main" }` and `adk = { git = "https://github.com/neko233-com/adk-wang", branch = "main" }`. Import with `import adk;` and keep the resolved lock.
@@ -25,6 +25,7 @@ Use the exact package API, not a guessed standard-library equivalent.
 - Streaming: `NewStreamAssembler(...)`/`DefaultStreamAssembler()`, `FeedAssembler(state, chunk, sink)`, `FinishAssembler(state)` produce a validated `ai.ChatResponse` with assembled `tool_calls`; use inside a `Model` adapter.
 - Model adapters: implement `Model.Generate(bodyJson, sink) -> ai.ChatResponse`, or use `new OpenAiClient { Transport: ..., Url: ..., ApiKey: ..., MaxResponseBytes: ... }` with a caller-supplied `HttpTransport.Post(url, headers, body) -> HttpReply`. Construction must pass an owned transport value (not a function parameter).
 - Multi-agent: `RunSequential(agents, model, tools, session, input, config)` runs 1–32 agents in order on one session, feeding each stage the previous final text.
+- Parallel batch: `NewParallelTask(agent, input, sessionId)`, `DefaultParallelConfig()` (`MaxAgents` 128, configurable 1–1,000,000; `StopOnError` false; `KeepEvents` true), `RunParallel(tasks, model, tools, config, parallel)` and `RunParallelGuarded(..., policy)` run a bounded batch of independent agents, each on a fresh session (`sessionId` or `agent-<index>`), returning `ParallelResult` with `Total/Succeeded/Failed/Skipped/.../Outcomes: List<AgentOutcome>`. Current execution is sequential on the calling thread because Wang 1.0.10 rejects capturing class/interface values into `Task.Launch`/`wang func` (`E_TASK_CAPTURE_UNSAFE`); do not claim multi-threaded throughput.
 - State/persistence: `SetState`/`GetState` (JSON text by literal key), `SaveSession`/`LoadSession`/`CloneSession` (versioned JSON, `"version": 1`).
 - Telemetry: `RunResult` carries `FinishReason`/`DurationMs`; `EventJson(event)` and `ResultJson(result)` render JSON (content included — caller redacts).
 
@@ -33,13 +34,14 @@ Use the exact package API, not a guessed standard-library equivalent.
 - Core performs no network, credentials, logging or automatic authorization. `OpenAiClient` only calls the injected `HttpTransport`; a `Toolset` registration is the allowlist, with `Policy` as an optional veto.
 - Defaults: 8 model steps, 1024 completion tokens, 512 KiB request, 1 MiB response, 64 KiB argument budget, 64 KiB tool output, unlimited tokens, 128 tool calls, 200 context messages, single-attempt retry. `MaxSteps` 1–64; tools ≤ 64; names `[A-Za-z0-9_-]{1,64}`; unique.
 - Dispatch order: bounded JSON object → declared name → schema validation (`SchemaValidationFailed`) → policy (`Policy.CheckTool`) → tool-call budget (`ToolCallBudgetExceeded`) → `Toolset.Call`. Tool errors become `"Error: <code>"` tool messages and failed tool events; the loop continues so the model can recover. `MaxStepsExceeded`, `TokenBudgetExceeded`, `ToolCallBudgetExceeded`, exhausted model failures and non-stop finishes abort with `Ok: false` and all events so far.
-- Not included: provider-specific options, parallel tool execution, tokenizers/pricing, async schedulers.
+- Not included: provider-specific options, parallel tool execution, tokenizers/pricing, async schedulers, true multi-threaded execution of injected `Model`/`Toolset` handlers.
+- Versioning: patch-only bumps (e.g. `0.1.0` → `0.1.1`); never jump minor versions in one change.
 - Wang ownership: do not store a handler/interface parameter into a field or container; pass `Model`/`Toolset`/`TextSink`/`Policy` as function or method parameters.
 - Test-host note: in `wang test`, `Time.NowMs()` does not advance across `Time.SleepMs`; assert backoff via `RetryDelayMs` rather than wall-clock durations.
 
 ## Local validation
 
-- Start with `wang check .`; run only the affected existing test group(s): `tests/Adk.test.wang`, `tests/Session.test.wang`, `tests/Streaming.test.wang`, `tests/Resilience.test.wang`.
+- Start with `wang check .`; run only the affected existing test group(s): `tests/Adk.test.wang`, `tests/Session.test.wang`, `tests/Streaming.test.wang`, `tests/Resilience.test.wang`, `tests/Parallel.test.wang`.
 - Example from repo root: `wang test tests/Resilience.test.wang --strict -j 1` and `wang test tests/Resilience.test.wang --strict --native -j 1` (likewise for the other groups).
 - Run `wang run examples/OfflineDemo.wang`; regenerate public function docs with `wang run tools/GenerateApi.wang` (every `pub fn` needs a `// @api <English> | <中文>` comment line directly above it); run `wang format .` before committing.
 - All fixtures are offline synthetic models/toolsets/HTTP transports. Never claim real provider, TLS or network acceptance beyond actual evidence.

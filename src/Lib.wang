@@ -1123,3 +1123,126 @@ pub fn RunSequential(agents: List<Agent>, model: Model, tools: Toolset, session:
     }
     return new RunResult { Ok: ok, Code: code, Text: text, FinishReason: finishReason, Steps: steps, Events: events, PromptTokens: promptTokens, CompletionTokens: completionTokens, TotalTokens: totalTokens, DurationMs: Time.NowMs() - started };
 }
+
+// ---------------------------------------------------------------- parallel batch
+
+pub class ParallelTask {
+    Agent: Agent;
+    Input: string;
+    SessionId: string;
+}
+
+pub class ParallelConfig {
+    MaxAgents: int32;
+    StopOnError: bool;
+    KeepEvents: bool;
+}
+
+pub class AgentOutcome {
+    Index: int32;
+    SessionId: string;
+    Ok: bool;
+    Code: string;
+    Text: string;
+    FinishReason: string;
+    Steps: int32;
+    PromptTokens: int64;
+    CompletionTokens: int64;
+    TotalTokens: int64;
+    DurationMs: int64;
+    Events: List<Event>;
+}
+
+pub class ParallelResult {
+    Ok: bool;
+    Code: string;
+    Total: int32;
+    Succeeded: int32;
+    Failed: int32;
+    Skipped: int32;
+    Steps: int32;
+    PromptTokens: int64;
+    CompletionTokens: int64;
+    TotalTokens: int64;
+    DurationMs: int64;
+    Outcomes: List<AgentOutcome>;
+}
+
+// @api Create a batch task pairing an agent, its user input and an optional session id (empty id defaults to agent-<index>). | 创建批次任务：绑定智能体、用户输入与可选会话 id（空 id 默认为 agent-<index>）。
+pub fn NewParallelTask(agent: Agent, input: string, sessionId: string) -> ParallelTask {
+    return new ParallelTask { Agent: new Agent { Name: agent.Name, Model: agent.Model, Instruction: agent.Instruction, MaxSteps: agent.MaxSteps }, Input: input, SessionId: sessionId };
+}
+
+// @api Default parallel batch limits: at most 128 agents, keep running after failures, keep per-agent events. | 默认并行批次限制：最多 128 个智能体，失败后继续执行，保留每个智能体的事件。
+pub fn DefaultParallelConfig() -> ParallelConfig {
+    return new ParallelConfig { MaxAgents: 128, StopOnError: false, KeepEvents: true };
+}
+
+fn ParallelFailed(code: string, total: int32, started: int64) -> ParallelResult {
+    return new ParallelResult { Ok: false, Code: code, Total: total, Succeeded: 0, Failed: 0, Skipped: total, Steps: 0, PromptTokens: 0, CompletionTokens: 0, TotalTokens: 0, DurationMs: Time.NowMs() - started, Outcomes: List.New() };
+}
+
+fn ExecuteParallel(tasks: List<ParallelTask>, model: Model, tools: Toolset, config: RunConfig, parallel: ParallelConfig, policy: Policy) -> ParallelResult {
+    const started = Time.NowMs();
+    const total = tasks.Len();
+    if (parallel.MaxAgents < 1 || parallel.MaxAgents > 1000000) { return ParallelFailed("InvalidMaxAgents", total, started); }
+    if (total > parallel.MaxAgents) { return ParallelFailed("TooManyAgents", total, started); }
+    const configCode = ConfigError(config);
+    if (configCode != "") { return ParallelFailed(configCode, total, started); }
+    const outcomes: List<AgentOutcome> = List.New();
+    var ok = true;
+    var code = "";
+    var succeeded: int32 = 0;
+    var failed: int32 = 0;
+    var steps: int32 = 0;
+    var promptTokens: int64 = 0;
+    var completionTokens: int64 = 0;
+    var totalTokens: int64 = 0;
+    var i: int32 = 0;
+    var stopped = false;
+    while (i < total) {
+        if (stopped) { break; }
+        const task = tasks.Get(i);
+        var sessionId = task.SessionId;
+        if (sessionId == "") { sessionId = "agent-" + ToString(i); }
+        const session = NewSession(sessionId);
+        const result = RunGuarded(task.Agent, model, tools, session, task.Input, config, policy);
+        const outcomeEvents: List<Event> = List.New();
+        if (parallel.KeepEvents) {
+            var j: int32 = 0;
+            while (j < result.Events.Len()) {
+                const e = result.Events.Get(j);
+                outcomeEvents.Push(new Event { Kind: e.Kind, Step: e.Step, Name: e.Name, CallId: e.CallId, Ok: e.Ok, Content: e.Content, Code: e.Code });
+                j += 1;
+            }
+        }
+        outcomes.Push(new AgentOutcome { Index: i, SessionId: sessionId, Ok: result.Ok, Code: result.Code, Text: result.Text, FinishReason: result.FinishReason, Steps: result.Steps, PromptTokens: result.PromptTokens, CompletionTokens: result.CompletionTokens, TotalTokens: result.TotalTokens, DurationMs: result.DurationMs, Events: outcomeEvents });
+        steps += result.Steps;
+        promptTokens += result.PromptTokens;
+        completionTokens += result.CompletionTokens;
+        totalTokens += result.TotalTokens;
+        if (result.Ok) {
+            succeeded += 1;
+        } else {
+            failed += 1;
+            if (ok) {
+                ok = false;
+                code = result.Code;
+            }
+            if (parallel.StopOnError) { stopped = true; }
+        }
+        i += 1;
+    }
+    const skipped = total - outcomes.Len();
+    return new ParallelResult { Ok: ok, Code: code, Total: total, Succeeded: succeeded, Failed: failed, Skipped: skipped, Steps: steps, PromptTokens: promptTokens, CompletionTokens: completionTokens, TotalTokens: totalTokens, DurationMs: Time.NowMs() - started, Outcomes: outcomes };
+}
+
+// @api Run a batch of independent agents, each on a fresh session, capped by ParallelConfig.MaxAgents (default 128, max 1000000). | 运行一批独立智能体，各自使用独立会话，受 ParallelConfig.MaxAgents 限制（默认 128，最大 1000000）。
+pub fn RunParallel(tasks: List<ParallelTask>, model: Model, tools: Toolset, config: RunConfig, parallel: ParallelConfig) -> ParallelResult {
+    return ExecuteParallel(tasks, model, tools, config, parallel, new AllowAll {});
+}
+
+// @api Run a batch of independent agents under a policy, each on a fresh session, capped by ParallelConfig.MaxAgents. | 在策略约束下运行一批独立智能体，各自使用独立会话，受 ParallelConfig.MaxAgents 限制。
+pub fn RunParallelGuarded(tasks: List<ParallelTask>, model: Model, tools: Toolset, config: RunConfig, parallel: ParallelConfig, policy: Policy) -> ParallelResult {
+    return ExecuteParallel(tasks, model, tools, config, parallel, policy);
+}

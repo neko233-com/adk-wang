@@ -92,6 +92,9 @@ if (assembled.Ok) { return assembled.Response; }
 | `Loop` / `LoopStream` | 在已有会话上运行有界循环，不追加用户消息。 |
 | `RunGuarded` / `LoopGuarded` / `RunStreamGuarded` / `LoopStreamGuarded` | 同上，但带 `Policy` 可否决模型请求或工具调用。 |
 | `RunSequential(agents, model, tools, session, input, config)` | 在共享会话上顺序运行 1–32 个智能体，每阶段把上一阶段最终文本作为用户消息输入。 |
+| `NewParallelTask(agent, input, sessionId)` | 创建批次任务；空 `sessionId` 默认为 `agent-<index>`。 |
+| `DefaultParallelConfig()` | 并行批次限制：`MaxAgents` 默认 128（可配 1–1,000,000）、`StopOnError` false、`KeepEvents` true。 |
+| `RunParallel(tasks, model, tools, config, parallel)` / `RunParallelGuarded(..., policy)` | 运行一批有界、相互独立的智能体，各自使用全新会话，返回含每个智能体 `AgentOutcome` 的 `ParallelResult`。 |
 | `NewStreamAssembler(...)` / `DefaultStreamAssembler()` | 有界 SSE 流组装器状态（单事件/总量/事件数/调用数上限）。 |
 | `FeedAssembler(state, chunk, sink)` / `FinishAssembler(state)` | 输入原始 SSE 字节（把已校验文本增量转发给 `sink`），随后收尾为 `StreamResult { Ok, Code, Response }`。 |
 | `EventJson(event)` / `ResultJson(result)` | 把单个事件或整个运行结果渲染为遥测 JSON。 |
@@ -138,6 +141,9 @@ if (assembled.Ok) { return assembled.Response; }
 - `StreamAssembler { Decoder, Tools, Content, Usage, Valid, Error }` — 输入态；
   一次性使用（终态 `Finish` 后再 `Feed`/`Finish` 失败）。`Finish` 把
   `ai.CompletedToolCall` 映射为 OpenAI `tool_calls` JSON。
+- `ParallelTask { Agent, Input, SessionId }`、`ParallelConfig { MaxAgents, StopOnError, KeepEvents }`、
+  `AgentOutcome { Index, SessionId, Ok, Code, Text, FinishReason, Steps, PromptTokens, CompletionTokens, TotalTokens, DurationMs, Events }`、
+  `ParallelResult { Ok, Code, Total, Succeeded, Failed, Skipped, Steps, PromptTokens, CompletionTokens, TotalTokens, DurationMs, Outcomes }`。
 
 ## 契约与上限
 
@@ -190,10 +196,22 @@ if (assembled.Ok) { return assembled.Response; }
   请求体）。
 - 已注册工具视为已授权，除非 `Policy` 拒绝。只有调用方允许执行模型所请求的动作时
   才可注册；鉴权、凭据与副作用策略仍由 `Toolset`/`Model`/`Policy` 实现负责。
+- `RunParallel` 校验 `MaxAgents` 1–1,000,000（`InvalidMaxAgents`）、任务数 ≤
+  `MaxAgents`（`TooManyAgents`）与运行配置；被拒批次不执行任何任务且
+  `Skipped = Total`。每个任务使用全新会话（`sessionId` 或 `agent-<index>`）并
+  受给定 `Policy` 约束。`StopOnError: false`（默认）跑完全部任务并逐条记录失败；
+  `StopOnError: true` 在首个失败处停止并把其余标为 `Skipped`。仅当 `Failed == 0`
+  时 `Ok` 为真；`Code` 为第一个失败码。`KeepEvents: false` 丢弃单任务事件以限制
+  内存，同时保留聚合步数/令牌。空批次为成功的空操作。
+- 执行语义：Wang 1.0.10 检查器禁止把类/接口值（含 `Model`/`Toolset`）捕获进
+  `Task.Launch` 或 `wang func`（`E_TASK_CAPTURE_UNSAFE`），因此 `RunParallel`
+  目前在调用线程上顺序执行批次。批次 API、上限与结果契约已完整并可按并行替换
+  执行器，但当前不提供多线程吞吐或 100 万并发线程；内存随任务列表与保留的结果
+  增长。
 - 遥测辅助函数（`EventJson`/`ResultJson`）包含消息内容；发往不受信接收端前请先
   脱敏。库本身不写任何日志。
 - 不包含：供应商特有选项、Responses API、并行工具执行、分词器/费用估算、
-  异步/并发调度器。
+  异步/并发调度器、注入 `Model`/`Toolset` 处理器的真实多线程执行。
 
 ## 本地验证
 
@@ -208,12 +226,14 @@ wang test tests/Streaming.test.wang --strict -j 1
 wang test tests/Streaming.test.wang --strict --native -j 1
 wang test tests/Resilience.test.wang --strict -j 1
 wang test tests/Resilience.test.wang --strict --native -j 1
+wang test tests/Parallel.test.wang --strict -j 1
+wang test tests/Parallel.test.wang --strict --native -j 1
 wang run examples/OfflineDemo.wang
 wang run tools/GenerateApi.wang
 ```
 
 全部测试使用离线合成夹具（脚本化模型、内存工具集与假 HTTP 传输）。不访问真实
-供应商、TLS、网络或付费调用。Windows amd64 + Wang 1.0.10 实测：VM 45 个、
-native 45 个测试全部通过，0 个 unsupported。
+供应商、TLS、网络或付费调用。Windows amd64 + Wang 1.0.10 实测：VM 53 个、
+native 53 个测试全部通过，0 个 unsupported。
 
 MIT 协议。
