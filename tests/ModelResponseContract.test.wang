@@ -1,17 +1,17 @@
 import "../src/Lib.wang" as Adk;
-import ai;
+import Ai;
 fn KnownUsage()->json{return Json.Parse(r#"{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}"#);}
-fn Reply(content:string,finish:string,calls:json,usage:json)->ai.ChatResponse{return new ai.ChatResponse{Ok:true,Code:"",Content:content,FinishReason:finish,ToolCalls:calls,Usage:usage};}
+fn Reply(content:string,finish:string,calls:json,usage:json)->Ai.ChatResponse{return new Ai.ChatResponse{Ok:true,Code:"",Content:content,FinishReason:finish,ToolCalls:calls,Usage:usage};}
 fn ValidCalls()->json{return Json.Parse(r#"[{"id":"call-1","type":"function","function":{"name":"echo","arguments":"{}"}}]"#);}
 class ContractModel implements Adk.Model {
  Mode:string; Calls:int32; Session:Adk.Session;
- fn Generate(bodyJson:string,sink:Adk.TextSink)->ai.ChatResponse{
+ fn Generate(bodyJson:string,sink:Adk.TextSink)->Ai.ChatResponse{
   self.Calls+=1;
   if(self.Mode=="empty"){return Reply("","stop",Json.Array(),KnownUsage());}
   if(self.Mode=="badtool"){return Reply("","tool_calls",Json.Null(),KnownUsage());}
   if(self.Mode=="duplicate"){return Reply("","tool_calls",Json.Parse(r#"[{"id":"call-1","type":"function","function":{"name":"echo","arguments":"{}"}},{"id":"call-1","type":"function","function":{"name":"echo","arguments":"{}"}}]"#),KnownUsage());}
   if(self.Mode=="code"){const r=Reply("text","stop",Json.Array(),KnownUsage());r.Code="unexpected";return r;}
-  if(self.Mode=="blankfailure"){return new ai.ChatResponse{Ok:false,Code:"",Content:"",FinishReason:"",ToolCalls:Json.Array(),Usage:KnownUsage()};}
+  if(self.Mode=="blankfailure"){return new Ai.ChatResponse{Ok:false,Code:"",Content:"",FinishReason:"",ToolCalls:Json.Array(),Usage:KnownUsage()};}
   if(self.Mode=="invalidusage"){return Reply("text","stop",Json.Array(),Json.Parse(r#"{"prompt_tokens":3,"completion_tokens":-1,"total_tokens":5}"#));}
   if(self.Mode=="mutate"||self.Mode=="mutatetool"){self.Session.Messages=Json.Object();if(self.Mode=="mutatetool"){return Reply("","tool_calls",ValidCalls(),KnownUsage());}return Reply("text","stop",Json.Array(),KnownUsage());}
   if(self.Mode=="emptylength"){return Reply("","length",Json.Array(),KnownUsage());}

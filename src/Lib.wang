@@ -1,9 +1,9 @@
 // adk-wang — production-oriented, bounded, transport-agnostic agent development kit for Wang.
 // Layered on wang-ai for Chat Completions framing, response validation and tool-call checks.
 // No network I/O, credentials storage or logging: callers supply a Model/toolset/policy.
-import ai;
-import jsonwire;
-import utf8;
+import Ai;
+import JsonWire;
+import Utf8;
 
 // ---------------------------------------------------------------- tools
 
@@ -37,7 +37,7 @@ pub interface TextSink {
 }
 
 pub interface Model {
-    fn Generate(bodyJson: string, sink: TextSink) -> ai.ChatResponse;
+    fn Generate(bodyJson: string, sink: TextSink) -> Ai.ChatResponse;
 }
 
 pub class PolicyDecision {
@@ -85,7 +85,7 @@ pub class OpenAiClient implements Model {
     ApiKey: string;
     MaxResponseBytes: int32;
 
-    fn Generate(bodyJson: string, sink: TextSink) -> ai.ChatResponse {
+    fn Generate(bodyJson: string, sink: TextSink) -> Ai.ChatResponse {
         if (!SafeHeaderValue(self.ApiKey)) { return AdkFailure("InvalidApiKey"); }
         if (self.Url == "" || self.Url.AsBytes().Len() > 4096) { return AdkFailure("InvalidEndpointUrl"); }
         if (!SafeHeaderValue(self.Url)) { return AdkFailure("InvalidEndpointUrl"); }
@@ -104,7 +104,7 @@ pub class OpenAiClient implements Model {
         if (reply.Status >= 500) { return AdkFailure("ServerError"); }
         if (reply.Status < 200 || reply.Status >= 300) { return AdkFailure("HttpError"); }
         if (reply.Body.AsBytes().Len() > self.MaxResponseBytes) { return AdkFailure("ResponseTooLarge"); }
-        return ai.ParseChatResponse(reply.Body, self.MaxResponseBytes);
+        return Ai.ParseChatResponse(reply.Body, self.MaxResponseBytes);
     }
 }
 
@@ -113,12 +113,12 @@ pub class OpenAiClient implements Model {
 pub class StreamResult {
     Ok: bool;
     Code: string;
-    Response: ai.ChatResponse;
+    Response: Ai.ChatResponse;
 }
 
 pub class StreamAssembler {
-    Decoder: ai.StreamDecoder;
-    Tools: ai.ToolAssembler;
+    Decoder: Ai.StreamDecoder;
+    Tools: Ai.ToolAssembler;
     Content: string;
     Usage: json;
     Valid: bool;
@@ -126,13 +126,13 @@ pub class StreamAssembler {
 
     fn Feed(chunk: bytes, sink: TextSink) -> bool {
         if (!self.Valid) { return false; }
-        if (!ai.FeedTools(self.Tools, chunk)) {
+        if (!Ai.FeedTools(self.Tools, chunk)) {
             self.Valid = false;
             self.Error = self.Tools.Error;
             if (self.Error == "") { self.Error = "ToolAssemblyFailed"; }
             return false;
         }
-        const batch = ai.FeedStream(self.Decoder, chunk);
+        const batch = Ai.FeedStream(self.Decoder, chunk);
         if (!batch.Ok) {
             self.Valid = false;
             self.Error = batch.Code;
@@ -156,12 +156,12 @@ pub class StreamAssembler {
 
     fn Finish() -> StreamResult {
         if (!self.Valid) { return StreamFail(self.Error); }
-        if (!ai.FinishStream(self.Decoder)) {
+        if (!Ai.FinishStream(self.Decoder)) {
             self.Valid = false;
             self.Error = self.Decoder.Error;
             return StreamFail(self.Error);
         }
-        const assembly = ai.FinishTools(self.Tools);
+        const assembly = Ai.FinishTools(self.Tools);
         if (!assembly.Ok) {
             self.Valid = false;
             self.Error = assembly.Code;
@@ -181,14 +181,14 @@ pub class StreamAssembler {
             Json.Push(calls, entry);
             i += 1;
         }
-        const response = new ai.ChatResponse { Ok: true, Code: "", Content: self.Content, FinishReason: assembly.FinishReason, ToolCalls: calls, Usage: Json.Parse(Json.Stringify(self.Usage)) };
+        const response = new Ai.ChatResponse { Ok: true, Code: "", Content: self.Content, FinishReason: assembly.FinishReason, ToolCalls: calls, Usage: Json.Parse(Json.Stringify(self.Usage)) };
         self.Valid = false;
         return new StreamResult { Ok: true, Code: "", Response: response };
     }
 }
 
 fn StreamFail(code: string) -> StreamResult {
-    return new StreamResult { Ok: false, Code: code, Response: new ai.ChatResponse { Ok: false, Code: code, Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() } };
+    return new StreamResult { Ok: false, Code: code, Response: new Ai.ChatResponse { Ok: false, Code: code, Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() } };
 }
 
 // ---------------------------------------------------------------- sessions
@@ -367,10 +367,10 @@ fn SafeNumber(data: bytes, start: int32, end: int32) -> bool {
         i += 1;
     }
     if (decimal) { return end - start <= 32; }
-    return jsonwire.read_i64_window(data, start, end - start).ok;
+    return JsonWire.read_i64_window(data, start, end - start).ok;
 }
 
-fn CheckTokens(scan: jsonwire.Scan) -> bool {
+fn CheckTokens(scan: JsonWire.Scan) -> bool {
     if (!scan.ok) { return false; }
     const scopes: List<int32> = List.New();
     const keys: Set<string> = Set.New();
@@ -385,7 +385,7 @@ fn CheckTokens(scan: jsonwire.Scan) -> bool {
             scopes.Pop();
         } else if (token.kind == "key") {
             if (token.end - token.start > 4096) { return false; }
-            const decoded = jsonwire.decode_string_window(scan.data, token.start, token.end - token.start, 4096, 4096);
+            const decoded = JsonWire.decode_string_window(scan.data, token.start, token.end - token.start, 4096, 4096);
             if (!decoded.ok || scopes.Len() == 0) { return false; }
             const scoped = ToString(scopes.Get(scopes.Len() - 1)) + ":" + decoded.data.AsString();
             if (keys.Has(scoped)) { return false; }
@@ -401,8 +401,8 @@ fn CheckTokens(scan: jsonwire.Scan) -> bool {
 fn ValidJson(text: string, bound: int32) -> bool {
     if (bound < 1 || bound > 1048576) { return false; }
     const raw = text.AsBytes();
-    if (raw.Len() < 1 || raw.Len() > bound || !utf8.valid(raw)) { return false; }
-    return CheckTokens(jsonwire.scan_window(raw, 0, raw.Len(), bound, 48, 100000));
+    if (raw.Len() < 1 || raw.Len() > bound || !Utf8.valid(raw)) { return false; }
+    return CheckTokens(JsonWire.scan_window(raw, 0, raw.Len(), bound, 48, 100000));
 }
 
 fn ValidName(value: string, maxBytes: int32) -> bool {
@@ -431,8 +431,8 @@ fn TokenInt(usage: json, key: string) -> int64 {
     return n;
 }
 
-fn AdkFailure(code: string) -> ai.ChatResponse {
-    return new ai.ChatResponse { Ok: false, Code: code, Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() };
+fn AdkFailure(code: string) -> Ai.ChatResponse {
+    return new Ai.ChatResponse { Ok: false, Code: code, Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() };
 }
 
 // ---------------------------------------------------------------- tool schema subset validator
@@ -652,7 +652,7 @@ fn MessagesValid(messages: json) -> bool {
     if (Json.Type(messages) != "array") { return false; }
     if (Json.Len(messages) == 0) { return true; }
     if (Json.Len(messages) > 256) { return false; }
-    const probe = ai.BuildChat("model", Json.Stringify(messages), "[]", false, 16, 1048576);
+    const probe = Ai.BuildChat("model", Json.Stringify(messages), "[]", false, 16, 1048576);
     return probe.Ok;
 }
 
@@ -812,8 +812,8 @@ pub fn ResultJson(r: RunResult) -> string {
 
 // @api Create a bounded SSE assembler that forwards text deltas and validates complete tool calls. | 创建有界 SSE 组装器，转发文本增量并校验完整工具调用。
 pub fn NewStreamAssembler(maxEventBytes: int32, maxTotalBytes: int64, maxEvents: int32, maxCalls: int32, perCallBytes: int32, totalArgumentBytes: int32) -> StreamAssembler {
-    const decoder = ai.NewStreamDecoder(maxEventBytes, maxTotalBytes, maxEvents);
-    const tools = ai.NewToolAssembler(maxEventBytes, maxTotalBytes, maxEvents, maxCalls, perCallBytes, totalArgumentBytes);
+    const decoder = Ai.NewStreamDecoder(maxEventBytes, maxTotalBytes, maxEvents);
+    const tools = Ai.NewToolAssembler(maxEventBytes, maxTotalBytes, maxEvents, maxCalls, perCallBytes, totalArgumentBytes);
     var valid = decoder.Valid && tools.Valid;
     var code = "";
     if (!decoder.Valid) { code = decoder.Error; } else if (!tools.Valid) { code = tools.Error; }
@@ -899,7 +899,7 @@ fn DispatchTools(tools: Toolset, schemas: json, session: Session, calls: json, c
         var content = "";
         var code = "";
         const params = ToolParameters(schemas, name);
-        if (!ai.ValidateToolArguments(args, config.MaxArgumentBytes)) {
+        if (!Ai.ValidateToolArguments(args, config.MaxArgumentBytes)) {
             code = "InvalidToolArguments";
             content = "Error: InvalidToolArguments";
         } else if (Json.Type(params) != "object") {
@@ -977,7 +977,7 @@ fn ExecuteLoop(agent: Agent, model: Model, tools: Toolset, session: Session, con
                     break;
                 }
                 const messagesJson = RequestMessages(agent, session, config.MaxContextMessages);
-                const request = ai.BuildChat(agent.Model, messagesJson, toolsJson, false, config.MaxCompletionTokens, config.MaxRequestBytes);
+                const request = Ai.BuildChat(agent.Model, messagesJson, toolsJson, false, config.MaxCompletionTokens, config.MaxRequestBytes);
                 if (!request.Ok) {
                     trace.Record("error", trace.Steps, agent.Name, "", false, "", request.Code);
                     code = request.Code;
@@ -1015,7 +1015,7 @@ fn ExecuteLoop(agent: Agent, model: Model, tools: Toolset, session: Session, con
                 // ParseChatResponse output. Validate the same canonical model
                 // contract before any assistant session mutation/tool dispatch.
                 // Known actual usage above remains accounted on refusal.
-                const responseCode = ai.ValidateChatResponse(response, config.MaxResponseBytes);
+                const responseCode = Ai.ValidateChatResponse(response, config.MaxResponseBytes);
                 if (responseCode != "") {
                     code = responseCode;
                     trace.Record("error", trace.Steps, agent.Name, "", false, "", code);

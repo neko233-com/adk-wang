@@ -1,15 +1,15 @@
 import "../src/Lib.wang" as Adk;
-import ai;
+import Ai;
 
 class AdkScriptedModel implements Adk.Model {
     Replies: List<string>;
     Seen: List<string>;
     Next: int32;
     Deltas: List<string>;
-    fn Generate(bodyJson: string, sink: Adk.TextSink) -> ai.ChatResponse {
+    fn Generate(bodyJson: string, sink: Adk.TextSink) -> Ai.ChatResponse {
         self.Seen.Push(bodyJson);
         if (self.Next >= self.Replies.Len()) {
-            return new ai.ChatResponse { Ok: false, Code: "NoMoreReplies", Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() };
+            return new Ai.ChatResponse { Ok: false, Code: "NoMoreReplies", Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() };
         }
         const body = self.Replies.Get(self.Next);
         self.Next += 1;
@@ -18,13 +18,13 @@ class AdkScriptedModel implements Adk.Model {
             sink.OnDelta(self.Deltas.Get(i));
             i += 1;
         }
-        return ai.ParseChatResponse(body, 65536);
+        return Ai.ParseChatResponse(body, 65536);
     }
 }
 
 class AdkBrokenModel implements Adk.Model {
-    fn Generate(bodyJson: string, sink: Adk.TextSink) -> ai.ChatResponse {
-        return new ai.ChatResponse { Ok: false, Code: "TransportDown", Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() };
+    fn Generate(bodyJson: string, sink: Adk.TextSink) -> Ai.ChatResponse {
+        return new Ai.ChatResponse { Ok: false, Code: "TransportDown", Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() };
     }
 }
 

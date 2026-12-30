@@ -1,8 +1,8 @@
 version = 3
 
 [[packages]]
-name = "ai"
+name = "Ai"
 git = "https://github.com/neko233-com/wang-ai"
 selector = "branch"
 tag = "main"
-commit = "ac668ff1e23ba8683e350828dcd433d1b7c57ad2"
+commit = "fb8a4df16ddcca99aa6eb3693f990cc36e5df5e9"

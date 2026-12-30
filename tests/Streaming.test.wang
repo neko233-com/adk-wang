@@ -1,5 +1,5 @@
 import "../src/Lib.wang" as Adk;
-import ai;
+import Ai;
 
 class StreamCaptureSink implements Adk.TextSink {
     Text: string;
@@ -28,9 +28,9 @@ class StreamAddTools implements Adk.Toolset {
 class SseModel implements Adk.Model {
     Payloads: List<string>;
     Next: int32;
-    fn Generate(bodyJson: string, sink: Adk.TextSink) -> ai.ChatResponse {
+    fn Generate(bodyJson: string, sink: Adk.TextSink) -> Ai.ChatResponse {
         if (self.Next >= self.Payloads.Len()) {
-            return new ai.ChatResponse { Ok: false, Code: "NoMoreReplies", Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() };
+            return new Ai.ChatResponse { Ok: false, Code: "NoMoreReplies", Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() };
         }
         const payload = self.Payloads.Get(self.Next).AsBytes();
         self.Next += 1;
@@ -49,8 +49,8 @@ class SseModel implements Adk.Model {
     }
 }
 
-fn AdkStreamFailure(code: string) -> ai.ChatResponse {
-    return new ai.ChatResponse { Ok: false, Code: code, Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() };
+fn AdkStreamFailure(code: string) -> Ai.ChatResponse {
+    return new Ai.ChatResponse { Ok: false, Code: code, Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() };
 }
 
 fn StreamSse(obj: string) -> string { return "data: " + obj + "\n\n"; }

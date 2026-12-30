@@ -5,4 +5,4 @@ entry = "src/Lib.wang"
 description = "Production-oriented bounded agent framework for Wang: agents, schema/policy guards, retries, budgets, SSE assembly, OpenAI HTTP adapter and serial workflows and bounded blocking-worker batches over wang-ai"
 
 [dependencies]
-ai = { git = "https://github.com/neko233-com/wang-ai", branch = "main" }
+Ai = { git = "https://github.com/neko233-com/wang-ai", branch = "main" }

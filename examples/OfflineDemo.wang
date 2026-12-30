@@ -1,14 +1,14 @@
 import "../src/Lib.wang" as Adk;
-import ai;
+import Ai;
 
 class ScriptModel implements Adk.Model {
     Step: int32;
-    fn Generate(bodyJson: string, sink: Adk.TextSink) -> ai.ChatResponse {
+    fn Generate(bodyJson: string, sink: Adk.TextSink) -> Ai.ChatResponse {
         if (self.Step == 0) {
             self.Step = 1;
-            return ai.ParseChatResponse(r#"{"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"add","arguments":"{\"a\":2,\"b\":3}"}}]},"finish_reason":"tool_calls"}]}"#, 65536);
+            return Ai.ParseChatResponse(r#"{"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"add","arguments":"{\"a\":2,\"b\":3}"}}]},"finish_reason":"tool_calls"}]}"#, 65536);
         }
-        return ai.ParseChatResponse(r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"2 + 3 = 5"},"finish_reason":"stop"}]}"#, 65536);
+        return Ai.ParseChatResponse(r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"2 + 3 = 5"},"finish_reason":"stop"}]}"#, 65536);
     }
 }
 class AddToolset implements Adk.Toolset {

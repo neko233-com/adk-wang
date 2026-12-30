@@ -1,13 +1,13 @@
 import "../src/Lib.wang" as Adk;
-import ai;
+import Ai;
 
 class BarrierModel implements Adk.Model {
     Ready: Channel<int64>;
     Release: Channel<int64>;
-    fn Generate(bodyJson:string,sink:Adk.TextSink)->ai.ChatResponse {
+    fn Generate(bodyJson:string,sink:Adk.TextSink)->Ai.ChatResponse {
       self.Ready.Send(1);
       AssertEq(self.Release.Receive(),7);
-      return ai.ParseChatResponse(r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,65536);
+      return Ai.ParseChatResponse(r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,65536);
     }
 }
 class EmptyTools implements Adk.Toolset {
@@ -103,8 +103,8 @@ fn ParallelBoundsAndEmptyNoLaunch(){
 }
 
 class LongModel implements Adk.Model {
-    fn Generate(bodyJson:string,sink:Adk.TextSink)->ai.ChatResponse {
-      return ai.ParseChatResponse(r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,65536);
+    fn Generate(bodyJson:string,sink:Adk.TextSink)->Ai.ChatResponse {
+      return Ai.ParseChatResponse(r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,65536);
     }
 }
 fn LongWorker(request:string,reply:Channel<string>){

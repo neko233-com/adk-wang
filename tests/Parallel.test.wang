@@ -1,22 +1,22 @@
 import "../src/Lib.wang" as Adk;
-import ai;
+import Ai;
 
 class ParModel implements Adk.Model {
     Replies: List<string>;
     Seen: List<string>;
     Next: int32;
-    fn Generate(bodyJson: string, sink: Adk.TextSink) -> ai.ChatResponse {
+    fn Generate(bodyJson: string, sink: Adk.TextSink) -> Ai.ChatResponse {
         self.Seen.Push(bodyJson);
         if (self.Next >= self.Replies.Len()) { return ParFailure("NoMoreReplies"); }
         const reply = self.Replies.Get(self.Next);
         self.Next += 1;
         if (reply.StartsWith("ERR:")) { return ParFailure(reply.Substr(4, reply.Len() - 4)); }
-        return ai.ParseChatResponse(reply, 65536);
+        return Ai.ParseChatResponse(reply, 65536);
     }
 }
 
-fn ParFailure(code: string) -> ai.ChatResponse {
-    return new ai.ChatResponse { Ok: false, Code: code, Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() };
+fn ParFailure(code: string) -> Ai.ChatResponse {
+    return new Ai.ChatResponse { Ok: false, Code: code, Content: "", FinishReason: "", ToolCalls: Json.Array(), Usage: Json.Null() };
 }
 
 class ParTools implements Adk.Toolset {

@@ -18,11 +18,11 @@ caller-supplied `HttpTransport`.
 
 ```toml
 [dependencies]
-ai = { git = "https://github.com/neko233-com/wang-ai", branch = "main" }
-adk = { git = "https://github.com/neko233-com/adk-wang", branch = "main" }
+Ai = { git = "https://github.com/neko233-com/wang-ai", branch = "main" }
+Adk = { git = "https://github.com/neko233-com/adk-wang", branch = "main" }
 ```
 
-Import with `import adk;` inside a consumer package (this repository uses
+Import with `import Adk;` inside a consumer package (this repository uses
 `import "../src/Lib.wang" as Adk;` in its own tests and examples). Keep the
 checked-in `wang.lock` pinned when you install a release.
 
@@ -310,3 +310,5 @@ MIT license.
 [Completion-owner coroutine integration / 终态完成队列实测](integration/coroutine-probes/completion-owner/README.md): six actual strict WBC modes including 8/32 continuous refill, worker panic without payload and StopOnError cancel/drain; scoped fixture only.
 
 Custom `Model` replies are validated by the same typed response contract as `wang-ai` raw parsing (exact AI pin ac668ff). A successful final reply must append a nonempty assistant message; malformed calls or failed session append stop before tools/next model call, and known usage/attempts remain counted without automatic blank-code retry. Empty length/content-filter retains explicit incomplete outcome without fake success. This is a synchronous adapter contract fix, not coroutine support.
+
+Current canonical source: `Adk` and exact `Ai` (`fb8a4df16ddcca99aa6eb3693f990cc36e5df5e9`), current primary compiler `1975465df82c`, CWANG=0 strict ownership and 61/61 synthetic source VM tests; no provider fees or calls. `RunParallelBlocking` remains explicitly blocking workers; coroutine-first full ADK execution is not claimed.

@@ -15,11 +15,11 @@ Agent Development Kit（ADK）：把 Chat Completions 协议串成可运行的�
 
 ```toml
 [dependencies]
-ai = { git = "https://github.com/neko233-com/wang-ai", branch = "main" }
-adk = { git = "https://github.com/neko233-com/adk-wang", branch = "main" }
+Ai = { git = "https://github.com/neko233-com/wang-ai", branch = "main" }
+Adk = { git = "https://github.com/neko233-com/adk-wang", branch = "main" }
 ```
 
-消费方包内用 `import adk;` 导入；本仓库自身测试与示例用
+消费方包内用 `import Adk;` 导入；本仓库自身测试与示例用
 `import "../src/Lib.wang" as Adk;`。发布版本请保留勾选的 `wang.lock`。
 
 ## 快速开始
@@ -267,3 +267,5 @@ MIT 协议。
 [Completion-owner coroutine integration / 终态完成队列实测](integration/coroutine-probes/completion-owner/README.md): six actual strict WBC modes including 8/32 continuous refill, worker panic without payload and StopOnError cancel/drain; scoped fixture only.
 
 自定义 `Model` 的成功应答与 `wang-ai` 原始解析共用类型化校验（AI 精确依赖 ac668ff）。最终成功必须追加非空 assistant 消息；非法工具调用或会话追加失败在调用工具/下一轮模型前停止，保留已知用量与实际调用次数，空失败码不会自动重试。此为同步适配器契约修复，不代表协程支持。
+
+当前规范使用 `Adk` 和 `Ai`，Ai 固定提交 `fb8a4df16ddcca99aa6eb3693f990cc36e5df5e9`。编译器 `1975465df82c` 下 CWANG=0 严格所有权检查与合成源 VM 61/61 通过；不调用真实服务。`RunParallelBlocking` 明确为阻塞 worker，暂不宣称完整协程 ADK。

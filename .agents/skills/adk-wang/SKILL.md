@@ -11,7 +11,7 @@ Use the exact package API, not a guessed standard-library equivalent.
 - Dependency: `ai` (`wang-ai`, branch `main`), exact pinned commit `8f399788638d2e9a82cd90e50114d86f3473a4e4` in v3 `wang.lock`.
 - Reviewed source: `ab241bfba28527ad8e6024661f7d3c4d0d8e3768`. The package also relies on builtin `jsonwire` and `utf8` for bounded JSON validation.
 - Read `wang.toml`, `src/Lib.wang`, `README.md` and `docs/API.html` before implementing a consumer; exact signatures and limits live there. Relative imports are case-sensitive.
-- For a new consumer, add both dependencies: `ai = { git = "https://github.com/neko233-com/wang-ai", branch = "main" }` and `adk = { git = "https://github.com/neko233-com/adk-wang", branch = "main" }`. Import with `import adk;` and keep the resolved lock.
+- For a new consumer, add both dependencies: `Ai = { git = "https://github.com/neko233-com/wang-ai", branch = "main" }` and `Adk = { git = "https://github.com/neko233-com/adk-wang", branch = "main" }`. Import with `import Adk;` and keep the resolved lock.
 - Own tests/examples in this repo import `../src/Lib.wang` as `Adk`.
 
 ## Choose the API
@@ -48,3 +48,5 @@ Use the exact package API, not a guessed standard-library equivalent.
 - Accounting v2: preserve known logical Steps, ModelAttempts (Generate invocations, not guaranteed wire calls or charges), prompt/completion/total token subtotals even when result/retained content discarded. AttemptsComplete false for dispatched missing/malformed/cancelled worker; UsageComplete false for absent/invalid usage, UsageOverflow explicit checked aggregate known subtotal without wrap/saturation and stop admission. MaxTotalTokens is a post-response threshold, not a spend cap. Actual affected6/6 each VM/WBC/native; targeted legacy retry/telemetry/sequential/serial VM5/5. No real provider, no coroutine or continuous-refill claim.
 
 - Custom successful Model response canonical `ai.ValidateChatResponse` (AI exact ac668ff1e23ba8683e350828dcd433d1b7c57ad2) before session/tool dispatch; empty stop and failed append explicit failure, malformed session refuses before model, known usage/attempts preserved, blank failure code never retries. Strict fresh lock413ca291 unchanged, exact compiler286b VM/WBC/native new2/2 each + four adjacent valid/partial/budget/streaming/tool cases (two each VM/WBC). No provider call.
+
+- Current canonical `Adk` / `Ai` source (AI exact `fb8a4df16ddcca99aa6eb3693f990cc36e5df5e9`) strict ownership and source VM 61/61 on primary compiler `1975465df82c`, CWANG=0. Historical probe receipts remain version-bound, not full coroutine ADK.
