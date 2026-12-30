@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 : "${WANG_GATE_COMPILER:?set exact absolute reviewed Wang compiler}"
 [[ "$WANG_GATE_COMPILER" == /* && -x "$WANG_GATE_COMPILER" ]]
-expected=286b2568e9837d3766715da2d1a9071a1aa927de1b814fcd240b52eb22fe1ec8
+expected=1975465df82c77aa5a1f0f45088ec0c3f355f11a955b85b089da4dc1e821930b
 [[ "$(shasum -a256 "$WANG_GATE_COMPILER" | cut -d' ' -f1)" == "$expected" ]]
 root=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$root/../../.." && pwd)
 scratch=$(mktemp -d /tmp/wang-adk-completion.XXXXXX)
@@ -13,18 +13,18 @@ mkdir "$scratch/consumer" "$scratch/consumer-home"
 cp -R "$root/src" "$root/tests" "$root/wang.toml" "$root/CompletionModelPeer.py" "$scratch/consumer/"
 # Only the exact reviewed committed ADK base; no copy of a local dirty tree or
 # duplicated library implementation in this fixture. Git is maintainer custody.
-git -C "$repo" show ab241bfba28527ad8e6024661f7d3c4d0d8e3768:src/Lib.wang > "$scratch/ADK.base.wang"
-[[ "$(shasum -a256 "$scratch/ADK.base.wang" | cut -d' ' -f1)" == fb3476e33b0858385a19ae3e96c35e3b66f52443da06d9646d0ae4ce7e0d2c9d ]]
+git -C "$repo" show 8d9d490f58141d82a04d1b60163c6593a18b73a8:src/Lib.wang > "$scratch/ADK.base.wang"
+[[ "$(shasum -a256 "$scratch/ADK.base.wang" | cut -d' ' -f1)" == 98669f5ca09bf158b9a0f40803a3a2f6d1c29383e945cf5836d6769c60f21f3c ]]
 python3 -B - "$scratch/ADK.base.wang" "$root/OperationLedger.fragment.wang" "$scratch/consumer/tests/OperationDraft.wang" <<'PY'
 import pathlib,sys
 base,fragment,out=map(pathlib.Path,sys.argv[1:]);out.write_text(base.read_text().rstrip()+"\n\n"+fragment.read_text())
 PY
-[[ "$(shasum -a256 "$scratch/consumer/tests/OperationDraft.wang" | cut -d' ' -f1)" == fd66c3966978788dfca207ca0f246baeb7a2dcc9719c6d935dba78d206042d80 ]]
+[[ "$(shasum -a256 "$scratch/consumer/tests/OperationDraft.wang" | cut -d' ' -f1)" == 34dda99dbc521c08909a4f9c76171484565274c652e1e838f999e7c24cf46377 ]]
 cd "$scratch/consumer"
 HOME="$scratch/consumer-home" CWANG=0 GIT_TERMINAL_PROMPT=0 "$WANG_GATE_COMPILER" get . \
-  --install adk --commit ab241bfba28527ad8e6024661f7d3c4d0d8e3768 \
-  --install ai --commit 8f399788638d2e9a82cd90e50114d86f3473a4e4 \
-  --install http --commit 90d44885016b7192e294e630d5f50eeb5d052405 --reachable
+  --install Adk --commit 8d9d490f58141d82a04d1b60163c6593a18b73a8 \
+  --install Ai --commit fb8a4df16ddcca99aa6eb3693f990cc36e5df5e9 \
+  --install WangHttp --commit efa2511f6d8a63b89f3a1be14b043e4e487c2206 --reachable
 cmp wang.lock "$root/wang.lock"
 python3 "$scratch/consumer/CompletionModelPeer.py" "$WANG_GATE_COMPILER" "$@"
 cmp wang.lock "$root/wang.lock"

@@ -2,6 +2,6 @@
 name="adk-coroutine-consumer-proof"
 entry="src/Main.wang"
 [dependencies]
-adk={git="https://github.com/neko233-com/adk-wang",branch="main"}
-ai={git="https://github.com/neko233-com/wang-ai",branch="main"}
-http={git="https://github.com/neko233-com/wang-http",branch="main"}
+Adk={git="https://github.com/neko233-com/adk-wang",branch="main"}
+Ai={git="https://github.com/neko233-com/wang-ai",branch="main"}
+WangHttp={git="https://github.com/neko233-com/wang-http",branch="main"}

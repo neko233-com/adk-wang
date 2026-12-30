@@ -1,13 +1,13 @@
-import "OperationDraft.wang" as adk;
-import ai;
-import http;
-import utf8;
-fn Open(index:int32,session:adk.Session,config:adk.RunConfig)->int64{
+import "OperationDraft.wang" as Adk;
+import Ai;
+import WangHttp;
+import Utf8;
+fn Open(index:int32,session:Adk.Session,config:Adk.RunConfig)->int64{
  const address="127.0.0.1:__PORT__";
- const chat=ai.BuildChat("provider/model",Json.Stringify(session.Messages),"[]",false,config.MaxCompletionTokens,config.MaxRequestBytes);Assert(chat.Ok);
- const request=http.NewRequest("POST","/job/"+ToString(index));
+ const chat=Ai.BuildChat("provider/model",Json.Stringify(session.Messages),"[]",false,config.MaxCompletionTokens,config.MaxRequestBytes);Assert(chat.Ok);
+ const request=WangHttp.NewRequest("POST","/job/"+ToString(index));
  request.Headers.Set("Host","localhost");request.Headers.Set("Connection","close");request.Headers.Set("Content-Type","application/json");
- request.Body=chat.Body;const wire=http.RenderRequest(request).AsBytes();Assert(wire.Len()>0);
+ request.Body=chat.Body;const wire=WangHttp.RenderRequest(request).AsBytes();Assert(wire.Len()>0);
  const socket=Net.TryTcpOpenStart(address,3000);Assert(socket>0);
  const deadline=Net.MonotonicMs()+3000;var connected=Net.TryTcpOpenFinish(socket);
  while(connected==0&&Net.MonotonicMs()<deadline){Time.SleepMs(1);connected=Net.TryTcpOpenFinish(socket);}
@@ -39,7 +39,7 @@ async fn ReadText(socket:int64,deadline:int64,token:CancellationToken,done:Chann
  if(!eof||used<=0){SendError(done,index,85);return;}
  const exact=Bytes.New(used+3);exact[0]=48+(index/10) as int32;exact[1]=48+(index%10) as int32;exact[2]=10;
  for i in 0..used{exact[i+3]=data[i];}
- if(!utf8.valid(exact)){SendError(done,index,85);return;}
+ if(!Utf8.valid(exact)){SendError(done,index,85);return;}
  Assert(done.TrySend(exact.AsString()));
 }
 fn WorkerToken(mode:string,index:int32)->CancellationToken{
@@ -47,34 +47,34 @@ fn WorkerToken(mode:string,index:int32)->CancellationToken{
  return Cancel.Token();
 }
 class ActiveModelOperation {
- Submission:int64; Lease:adk.OperationLeaseDraft; Session:adk.Session; Socket:int64; Pending:string; Messages:int32;
+ Submission:int64; Lease:Adk.OperationLeaseDraft; Session:Adk.Session; Socket:int64; Pending:string; Messages:int32;
 }
-fn FailureRow(code:string)->adk.OperationCompletionDraft{
- return new adk.OperationCompletionDraft{Ok:false,Code:code,Payload:"",Steps:1,ModelAttempts:1,AttemptsComplete:true,WireAttempts:1,WireComplete:true,Prompt:0,Completion:0,Total:0,UsageComplete:false,UsageOverflow:false};
+fn FailureRow(code:string)->Adk.OperationCompletionDraft{
+ return new Adk.OperationCompletionDraft{Ok:false,Code:code,Payload:"",Steps:1,ModelAttempts:1,AttemptsComplete:true,WireAttempts:1,WireComplete:true,Prompt:0,Completion:0,Total:0,UsageComplete:false,UsageOverflow:false};
 }
-fn DecodeModel(slot:ActiveModelOperation,config:adk.RunConfig)->adk.OperationCompletionDraft {
+fn DecodeModel(slot:ActiveModelOperation,config:Adk.RunConfig)->Adk.OperationCompletionDraft {
  const index=slot.Lease.JobIndex();if(slot.Messages!=1){return FailureRow("MissingOrDuplicatePayload");}
  const raw=slot.Pending;if(raw.StartsWith("E")){return FailureRow("UnknownOutcome");}
- const response=http.FinishBinaryFrame(raw.AsBytes(),false);
+ const response=WangHttp.FinishBinaryFrame(raw.AsBytes(),false);
  if(!response.TransportOk){Assert(response.UnknownOutcome);AssertEq(response.Response.Body.Len(),0);return FailureRow("UnknownOutcome");}
  if(response.Response.Status!=200){return FailureRow("KnownHttpFailure");}
- const chat=ai.ParseChatResponse(response.Response.Body.AsString(),config.MaxResponseBytes);
+ const chat=Ai.ParseChatResponse(response.Response.Body.AsString(),config.MaxResponseBytes);
  Assert(chat.Ok);AssertEq(chat.FinishReason,"stop");AssertEq(Json.Len(chat.ToolCalls),0);AssertEq(chat.Content,"答复-"+ToString(index));
  const prompt=Json.AsI64(Json.Get(chat.Usage,"prompt_tokens"));const completion=Json.AsI64(Json.Get(chat.Usage,"completion_tokens"));const total=Json.AsI64(Json.Get(chat.Usage,"total_tokens"));AssertEq(prompt,3);AssertEq(completion,2);AssertEq(total,5);
  Assert(slot.Session.AddMessage("assistant",chat.Content));
- return new adk.OperationCompletionDraft{Ok:true,Code:"",Payload:chat.Content,Steps:1,ModelAttempts:1,AttemptsComplete:true,WireAttempts:1,WireComplete:true,Prompt:prompt,Completion:completion,Total:total,UsageComplete:true,UsageOverflow:false};
+ return new Adk.OperationCompletionDraft{Ok:true,Code:"",Payload:chat.Content,Steps:1,ModelAttempts:1,AttemptsComplete:true,WireAttempts:1,WireComplete:true,Prompt:prompt,Completion:completion,Total:total,UsageComplete:true,UsageOverflow:false};
 }
 @Test
 fn ActualTerminalOwnerBoundedModel(){
- const total=__TOTAL__;const width=__WIDTH__;const mode="__MODE__";const config=adk.DefaultConfig();
- const ledger=adk.NewOperationLedgerDraft(123,total,width,width*2,(width as int64)*70000,(width as int64)*2*512,mode=="stop",mode=="stop");Assert(ledger.IsValid());
+ const total=__TOTAL__;const width=__WIDTH__;const mode="__MODE__";const config=Adk.DefaultConfig();
+ const ledger=Adk.NewOperationLedgerDraft(123,total,width,width*2,(width as int64)*70000,(width as int64)*2*512,mode=="stop",mode=="stop");Assert(ledger.IsValid());
  const owner=Task.Completions(width);
  const handles:List<Task> = List.New();const slots:List<ActiveModelOperation> = List.New();const done:Channel<string> = Channel.Create(width);
  var submission:int64=0;var published:int32=0;var known:int32=0;var unknown:int32=0;
  while(true){
   for admission in 0..width{
    const lease=ledger.TryAdmit(70000,512);if(!lease.Accepted()){break;}
-   const index=lease.JobIndex();const session=adk.NewSession("agent-"+ToString(index));Assert(session.AddMessage("user","prompt-"+ToString(index)));
+   const index=lease.JobIndex();const session=Adk.NewSession("agent-"+ToString(index));Assert(session.AddMessage("user","prompt-"+ToString(index)));
    const socket=Open(index,session,config);const fault=(mode=="panic"||mode=="stop")&&index==width-1;
    const handle=ReadText(socket,Net.MonotonicMs()+5000,WorkerToken(mode,index),done,index,fault);
    if(!owner.Track(submission,handle)){handle.Cancel();handle.Join();Net.TryClose(socket);Panic("completion registration refused");}

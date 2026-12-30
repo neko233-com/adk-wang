@@ -1,5 +1,13 @@
 # Installed one-turn model coroutine composition / 已安装单轮模型协程组合
 
+## Current canonical verification
+
+Current canonical public graph: ADK `8d9d490f58141d82a04d1b60163c6593a18b73a8`, AI `fb8a4df16ddcca99aa6eb3693f990cc36e5df5e9`, HTTP `efa2511f6d8a63b89f3a1be14b043e4e487c2206`, exact v3 lock `81fcbc0134b8e3fa5cf3f81c909af04e43b4e2f8ff76afe8220f5c5c06bc9976`, strict current compiler `1975465df82c77aa5a1f0f45088ec0c3f355f11a955b85b089da4dc1e821930b`, CWANG=0 primary Mac WBC, exact acquired installed cache and no provider credentials/calls. The scripts now require these current canonical pins; previous receipt below is historical.
+
+Actual current good mode 10/10 accepted/completed, peak8, refill before first, usage50, unknown0, sampled own process thread rows7; strict WBC 1/1. Other modes remain historical. No production coroutine RunParallel claim.
+
+## Historical exact verification
+
 Actual strict WBC with Wang 1.0.10 compiler SHA
 `09803fa81da7b752a2cfe614bfb803eafa09d39b3b8a08ba068ea1d35592686e`,
 physical Mac arm64, `CWANG=0`. Explicit fresh private HOME acquisition,

@@ -1,13 +1,13 @@
-import adk;
-import ai;
-import http;
-import utf8;
-fn Open(index:int32,session:adk.Session,config:adk.RunConfig)->int64{
+import Adk;
+import Ai;
+import WangHttp;
+import Utf8;
+fn Open(index:int32,session:Adk.Session,config:Adk.RunConfig)->int64{
  const address="127.0.0.1:__PORT__";
- const chat=ai.BuildChat("provider/model",Json.Stringify(session.Messages),"[]",false,config.MaxCompletionTokens,config.MaxRequestBytes);Assert(chat.Ok);
- const request=http.NewRequest("POST","/job/"+ToString(index));
+ const chat=Ai.BuildChat("provider/model",Json.Stringify(session.Messages),"[]",false,config.MaxCompletionTokens,config.MaxRequestBytes);Assert(chat.Ok);
+ const request=WangHttp.NewRequest("POST","/job/"+ToString(index));
  request.Headers.Set("Host","localhost");request.Headers.Set("Connection","close");request.Headers.Set("Content-Type","application/json");
- request.Body=chat.Body;const wire=http.RenderRequest(request).AsBytes();Assert(wire.Len()>0);
+ request.Body=chat.Body;const wire=WangHttp.RenderRequest(request).AsBytes();Assert(wire.Len()>0);
  const socket=Net.TryTcpOpenStart(address,3000);Assert(socket>0);
  const deadline=Net.MonotonicMs()+3000;var connected=Net.TryTcpOpenFinish(socket);
  while(connected==0&&Net.MonotonicMs()<deadline){Time.SleepMs(1);connected=Net.TryTcpOpenFinish(socket);}
@@ -38,7 +38,7 @@ async fn ReadText(socket:int64,deadline:int64,token:CancellationToken,done:Chann
  if(!eof||used<=0){SendError(done,index,85);return;}
  const exact=Bytes.New(used+3);exact[0]=48+(index/10) as int32;exact[1]=48+(index%10) as int32;exact[2]=10;
  for i in 0..used{exact[i+3]=data[i];}
- if(!utf8.valid(exact)){SendError(done,index,85);return;}
+ if(!Utf8.valid(exact)){SendError(done,index,85);return;}
  Assert(done.TrySend(exact.AsString()));
 }
 fn WorkerToken(mode:string,index:int32)->CancellationToken{
@@ -48,11 +48,11 @@ fn WorkerToken(mode:string,index:int32)->CancellationToken{
 @Test
 fn AsyncModelTextWithOwnedSplitFrameAndRefill(){
  const total=__TOTAL__;const width=__WIDTH__;const mode="__MODE__";const mixed=mode=="mixed";
- const config=adk.DefaultConfig();
+ const config=Adk.DefaultConfig();
  const handles:List<Task> = List.New();const sockets:List<int64> = List.New();
- const sessions:List<adk.Session> = List.New();const results:List<string> = List.New();
+ const sessions:List<Adk.Session> = List.New();const results:List<string> = List.New();
  for i in 0..total{
-   const session=adk.NewSession("agent-"+ToString(i));Assert(session.AddMessage("user","prompt-"+ToString(i)));
+   const session=Adk.NewSession("agent-"+ToString(i));Assert(session.AddMessage("user","prompt-"+ToString(i)));
    sessions.Push(session);results.Push("");
  }
  const done:Channel<string> = Channel.Create(width);
@@ -68,13 +68,13 @@ fn AsyncModelTextWithOwnedSplitFrameAndRefill(){
        Assert((mixed&&index==6&&payload=="EU")||(mode=="cancel"&&index==4&&payload=="EC"));
        outcomesUnknown+=1;AssertEq(Json.Len(sessions.Get(index).Messages),1);results.Set(index,"unknown");
    }else{
-       const response=http.FinishBinaryFrame(payload.AsBytes(),false);
+       const response=WangHttp.FinishBinaryFrame(payload.AsBytes(),false);
        if(mixed&&index==5){
            Assert(!response.TransportOk);Assert(response.UnknownOutcome);AssertEq(response.Response.Body.Len(),0);
            outcomesUnknown+=1;AssertEq(Json.Len(sessions.Get(index).Messages),1);results.Set(index,"truncated");
        }else{
            Assert(response.TransportOk);AssertEq(response.Response.Status,200);
-           const chat=ai.ParseChatResponse(response.Response.Body.AsString(),config.MaxResponseBytes);
+           const chat=Ai.ParseChatResponse(response.Response.Body.AsString(),config.MaxResponseBytes);
            Assert(chat.Ok);AssertEq(chat.FinishReason,"stop");AssertEq(Json.Len(chat.ToolCalls),0);
            AssertEq(chat.Content,"答复-"+ToString(index));AssertEq(Json.AsI64(Json.Get(chat.Usage,"prompt_tokens")),3);
            AssertEq(Json.AsI64(Json.Get(chat.Usage,"completion_tokens")),2);AssertEq(Json.AsI64(Json.Get(chat.Usage,"total_tokens")),5);

@@ -1,5 +1,13 @@
 # Exact completion-owner coroutine model proof / 终态所有者协程模型组合
 
+## Current canonical verification
+
+Current canonical public graph: ADK `8d9d490f58141d82a04d1b60163c6593a18b73a8`, AI `fb8a4df16ddcca99aa6eb3693f990cc36e5df5e9`, HTTP `efa2511f6d8a63b89f3a1be14b043e4e487c2206`, exact v3 lock `81fcbc0134b8e3fa5cf3f81c909af04e43b4e2f8ff76afe8220f5c5c06bc9976`, strict current compiler `1975465df82c77aa5a1f0f45088ec0c3f355f11a955b85b089da4dc1e821930b`, CWANG=0 primary Mac WBC, exact acquired installed cache and no provider credentials/calls. The scripts now require these current canonical pins; previous receipt below is historical.
+
+Actual five modes: good10/10 peak8 and good32 34/34 peak32 with refill before first; cancel8/8 (known7, unknown1); terminal panic10/10 (known9, unknown1); StopOnError8/8 (unknown8, skipped2). Each strict WBC 1/1, sampled own process thread rows7. This is scoped terminal-ledger proof, not production coroutine RunParallel.
+
+## Historical exact verification
+
 This is a **scoped integration fixture**, not a public ADK `RunParallel`,
 production provider, complete tool loop or secure transport. Wang1.0.10
 compiler SHA256 `286b2568e9837d3766715da2d1a9071a1aa927de1b814fcd240b52eb22fe1ec8`,
