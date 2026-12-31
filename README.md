@@ -102,6 +102,7 @@ if (assembled.Ok) { return assembled.Response; }
 | `RunSerialBatch(tasks, model, tools, config, parallel)` / `RunSerialBatchGuarded(..., policy)` | Explicitly serial batch using the same stateful adapters, fresh session per task. |
 | `RunParallelBlocking(tasks, launcher, config, parallel)` | Actual bounded blocking-worker waves using independent worker-owned adapters, copied indexed results in input order. |
 | `NewOperationLedger(...)` | Coordinator-local bounded admission, exact terminal leases and ordered publication; the caller owns tasks and transport. |
+| `RunCoroutineTaskGroup(...)` | WBC-only checked coroutine task coordinator, lazy input and input-ordered sink with bounded refill and cancel/timeout. |
 | `ExecuteBlockingParallelJob(request, model, tools, policy)` | Execute one validated copied job inside a worker and return its capped indexed result JSON. |
 | `NewStreamAssembler(...)` / `DefaultStreamAssembler()` | Bounded SSE stream assembler state (event/total/event-count/call limits). |
 | `FeedAssembler(state, chunk, sink)` / `FinishAssembler(state)` | Feed raw SSE bytes (forwards validated content deltas to `sink`), then finalize into `StreamResult { Ok, Code, Response }`. |
@@ -304,6 +305,8 @@ and a fake HTTP transport). No real provider, TLS, network I/O or paid call is
 performed. Historical Windows amd64 Wang 1.0.10 receipt before this batch: 53 VM and 53 native tests passed. New blocking-worker scope is verified separately on [the exact current compiler and Mac arm64](docs/ParallelBlocking.md); no current Windows execution claim.
 
 MIT license.
+[WBC coroutine task group](docs/CoroutineTaskGroup.md): ADK 0.1.5 on Wang 1.1.0; actual WBC 3/3 mock asynchronous refill before first pending timer, timeout and terminal cancellation, missing-payload and sink/source bounds. No full model RunParallel or source/native fallback.
+
 [Bounded operation coordinator](docs/OperationLedger.md): ADK 0.1.4 on Wang 1.1.0, fixed resident credits and ordered publication, exact terminal leases and cancel/drain. Actual affected pure ledger VM/WBC/native 4/4 each; separate actual WBC completion-owner refill/cancel 1/1. No full RunParallel or provider-throughput claim.
 
 [Scoped WBC coroutine transport probes](integration/coroutine-probes/README.md) independently verify real ready-driven refill, parked retry/cancel/no replay and held split binary frames; they do not expose an ADK coroutine-first API yet.

@@ -1,0 +1,110 @@
+import "../../src/Lib.wang" as Adk;
+
+// Pure synthetic asynchronous operation: no network/provider, no shared class
+// enters the worker. Only a checked timer task, copied string and channel.
+async fn MockFast(wire:string,reply:Channel<string>) {
+    const gate=Task.AfterMs(0);
+    const terminal=await gate;
+    const sent=reply.TrySend(wire);
+}
+async fn MockSlow(wire:string,reply:Channel<string>) {
+    const gate=Task.AfterMs(1500);
+    const terminal=await gate;
+    const sent=reply.TrySend(wire);
+}
+async fn MockNoReply() {
+    const gate=Task.AfterMs(0);
+    const terminal=await gate;
+}
+
+class TaskSource implements Adk.CoroutineTaskSource {
+    ReadIndexes:List<int32>;
+    Oversized:bool;
+    fn Read(index:int32)->Adk.CoroutineTaskInput {
+        self.ReadIndexes.Push(index);
+        if(self.Oversized){return new Adk.CoroutineTaskInput{Ok:true,Code:"",Payload:"long-input-000000000000000000000000000000000000"};}
+        return new Adk.CoroutineTaskInput{Ok:true,Code:"",Payload:"job-"+ToString(index)};
+    }
+}
+class TaskLauncher implements Adk.CoroutineTaskLauncher {
+    Mode:int32; Launches:int32; FirstLaunchMs:int64; SawRefillBeforeGate:bool;
+    fn Launch(token:CancellationToken,index:int32,request:string,reply:Channel<string>)->Task {
+        self.Launches+=1;
+        if(index==0){self.FirstLaunchMs=Net.MonotonicMs();}
+        // First worker owns a 1500ms timer. Any third launch within the
+        // 500ms group deadline must refill before this timer can complete.
+        if(index==2){self.SawRefillBeforeGate=Net.MonotonicMs()-self.FirstLaunchMs<500;}
+        if(self.Mode==1&&index==0){return MockNoReply();}
+        const wire=Adk.EncodeCoroutineTaskReply(index,"",request,32);
+        Assert(wire!="");
+        if((self.Mode==0&&index==0)||(self.Mode==1&&index==1)){
+            return MockSlow(wire,reply);
+        }
+        return MockFast(wire,reply);
+    }
+}
+class TaskSink implements Adk.CoroutineTaskSink {
+    Indexes:List<int32>; Codes:List<string>; Payloads:List<string>; Refuse:bool;
+    fn Publish(index:int32,ok:bool,code:string,payload:string)->bool {
+        self.Indexes.Push(index);self.Codes.Push(code);self.Payloads.Push(payload);
+        return !self.Refuse;
+    }
+}
+fn GroupConfig()->Adk.CoroutineTaskGroupConfig {
+    const c=Adk.DefaultCoroutineTaskGroupConfig();
+    c.MaxActive=2;c.MaxReorder=3;c.MaxRequestBytes=32;c.MaxResultBytes=32;
+    c.ActiveBudget=4096;c.OrderedBudget=1024;c.TimeoutMs=500;c.PollMs=10;
+    return c;
+}
+fn Source(oversize:bool)->TaskSource {
+    return new TaskSource{ReadIndexes:List.New(),Oversized:oversize};
+}
+fn Sink(refuse:bool)->TaskSink {
+    return new TaskSink{Indexes:List.New(),Codes:List.New(),Payloads:List.New(),Refuse:refuse};
+}
+
+@Test
+fn ActualTaskGroupOrderedRefillTimeoutAndDrain() {
+    const source=Source(false);const launcher=new TaskLauncher{Mode:0,Launches:0,FirstLaunchMs:0,SawRefillBeforeGate:false};const sink=Sink(false);
+    const config=GroupConfig();const caller=Cancel.Token();
+    const result=Adk.RunCoroutineTaskGroup(301,3,source,launcher,sink,caller,config);
+    Io.Println("GROUP code="+result.Code+" timedOut="+ToString(result.TimedOut)+" admitted="+ToString(result.Admitted)+" published="+ToString(result.Published)+" succeeded="+ToString(result.Succeeded)+" failed="+ToString(result.Failed)+" finished="+ToString(result.Finished));
+    Assert(!result.Ok);AssertEq(result.Code,"GroupTimeout");Assert(result.TimedOut);Assert(!result.ExternallyCancelled);
+    Assert(result.Finished);Assert(launcher.SawRefillBeforeGate);AssertEq(launcher.Launches,3);
+    AssertEq(result.Admitted,3);AssertEq(result.Published,3);AssertEq(result.Delivered,3);
+    AssertEq(result.Succeeded,2);AssertEq(result.Failed,1);AssertEq(result.Skipped,0);
+    AssertEq(result.PeakActive,2);AssertEq(result.Active,0);AssertEq(result.ActiveCharge,0);AssertEq(result.ReservedResultBytes,0);
+    AssertEq(source.ReadIndexes.Len(),3);AssertEq(sink.Indexes.Get(0),0);AssertEq(sink.Indexes.Get(1),1);AssertEq(sink.Indexes.Get(2),2);
+    AssertEq(sink.Codes.Get(0),"WorkerCancelled");AssertEq(sink.Payloads.Get(1),"job-1");AssertEq(sink.Payloads.Get(2),"job-2");
+    Assert(!caller.IsCancelled());
+}
+@Test
+fn MissingTerminalPayloadStopsWithoutBlockingAndCancelsPeer() {
+    const source=Source(false);const launcher=new TaskLauncher{Mode:1,Launches:0,FirstLaunchMs:0,SawRefillBeforeGate:false};const sink=Sink(false);
+    const config=GroupConfig();config.StopOnError=true;config.CancelOnError=true;
+    const result=Adk.RunCoroutineTaskGroup(302,3,source,launcher,sink,Cancel.Token(),config);
+    Io.Println("GROUP code="+result.Code+" timedOut="+ToString(result.TimedOut)+" admitted="+ToString(result.Admitted)+" published="+ToString(result.Published)+" succeeded="+ToString(result.Succeeded)+" failed="+ToString(result.Failed)+" finished="+ToString(result.Finished));
+    Assert(!result.Ok);AssertEq(result.Code,"MissingTaskResult");Assert(!result.TimedOut);Assert(result.Finished);
+    AssertEq(result.Admitted,2);AssertEq(result.Published,2);AssertEq(result.Delivered,2);AssertEq(result.Skipped,1);
+    AssertEq(result.Failed,2);AssertEq(result.Active,0);AssertEq(result.ReservedResultBytes,0);
+    AssertEq(launcher.Launches,2);AssertEq(source.ReadIndexes.Len(),2);
+    AssertEq(sink.Codes.Get(0),"MissingTaskResult");AssertEq(sink.Codes.Get(1),"WorkerCancelled");
+}
+@Test
+fn SinkRefusalAndOversizedSourceNeverReplay() {
+    const sink=Sink(true);const source=Source(false);const launcher=new TaskLauncher{Mode:2,Launches:0,FirstLaunchMs:0,SawRefillBeforeGate:false};
+    const config=GroupConfig();config.MaxReorder=2;
+    const result=Adk.RunCoroutineTaskGroup(303,3,source,launcher,sink,Cancel.Token(),config);
+    Io.Println("GROUP code="+result.Code+" timedOut="+ToString(result.TimedOut)+" admitted="+ToString(result.Admitted)+" published="+ToString(result.Published)+" succeeded="+ToString(result.Succeeded)+" failed="+ToString(result.Failed)+" finished="+ToString(result.Finished));
+    Assert(!result.Ok);AssertEq(result.Code,"SinkRejected");Assert(result.Finished);
+    AssertEq(result.Delivered,0);AssertEq(sink.Indexes.Len(),1);AssertEq(result.Admitted,2);AssertEq(result.Published,2);
+    AssertEq(result.Skipped,1);AssertEq(result.Active,0);AssertEq(result.ReservedResultBytes,0);
+    AssertEq(source.ReadIndexes.Len(),2);AssertEq(launcher.Launches,2);
+    const oversized=Source(true);const unused=new TaskLauncher{Mode:2,Launches:0,FirstLaunchMs:0,SawRefillBeforeGate:false};const accepted=Sink(false);
+    const config2=GroupConfig();config2.StopOnError=true;
+    const failed=Adk.RunCoroutineTaskGroup(304,3,oversized,unused,accepted,Cancel.Token(),config2);
+    Io.Println("OVERSIZED code="+failed.Code+" admitted="+ToString(failed.Admitted)+" published="+ToString(failed.Published));
+    Assert(!failed.Ok);AssertEq(failed.Code,"RequestTooLarge");Assert(failed.Finished);
+    AssertEq(unused.Launches,0);AssertEq(oversized.ReadIndexes.Len(),1);AssertEq(failed.Admitted,1);AssertEq(failed.Skipped,2);
+    AssertEq(failed.Published,1);AssertEq(failed.Delivered,1);AssertEq(accepted.Codes.Get(0),"RequestTooLarge");
+}

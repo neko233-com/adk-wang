@@ -97,6 +97,7 @@ if (assembled.Ok) { return assembled.Response; }
 | `RunSerialBatch(tasks, model, tools, config, parallel)` / `RunSerialBatchGuarded(..., policy)` | 明确顺序执行，共用有状态适配器、每任务独立会话。 |
 | `RunParallelBlocking(tasks, launcher, config, parallel)` | 实际并行的有界阻塞 worker 批次，每 worker 拥有独立适配器，按输入顺序收集结果。 |
 | `NewOperationLedger(...)` | 协调线程本地有界接纳、精确终态租约和按输入顺序发布；任务、传输由调用方负责。 |
+| `RunCoroutineTaskGroup(...)` | WBC 专用受检真协程任务协调器，按需输入、有序 sink、有界补位与取消/超时。 |
 | `ExecuteBlockingParallelJob(request, model, tools, policy)` | 在 worker 内执行复制请求，返回有界带索引 JSON。 |
 | `NewStreamAssembler(...)` / `DefaultStreamAssembler()` | 有界 SSE 流组装器状态（单事件/总量/事件数/调用数上限）。 |
 | `FeedAssembler(state, chunk, sink)` / `FinishAssembler(state)` | 输入原始 SSE 字节（把已校验文本增量转发给 `sink`），随后收尾为 `StreamResult { Ok, Code, Response }`。 |
@@ -261,6 +262,8 @@ v3 锁保留原 AI commit；明确获取：
 供应商、TLS、网络或付费调用。此前 Windows amd64 + Wang 1.0.10 历史记录：VM、native 各53个通过。本次阻塞并行独立验证 Mac arm64 VM/WBC/native 各5个通过，未声明新 Windows 实跑。
 
 MIT 协议。
+[WBC 协程任务组](docs/CoroutineTaskGroup.md)：ADK 0.1.5 基于 Wang 1.1.0，实际 WBC 3/3 模拟异步补位、超时/取消排空、缺回包及 sink/source 边界。不宣称完整模型 RunParallel，不回退到源码 VM/native。
+
 [有界操作协调账本](docs/OperationLedger.md)：ADK 0.1.4 基于 Wang 1.1.0，固定驻留额度、有序发布、精确终态租约及取消排空。实际受影响的纯账本 VM/WBC/native 各 4/4；单独的 WBC 真实任务终态补位/取消 1/1。不宣称完整 RunParallel 或供应商吞吐。
 
 [限定 WBC 协程传输实测](integration/coroutine-probes/README.md) 独立验证就绪驱动补位、挂起重试/取消/不重放、持有拆分二进制帧；暂未开放 ADK 协程优先接口。

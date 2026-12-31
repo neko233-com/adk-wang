@@ -1727,3 +1727,237 @@ pub fn NewOperationLedger(owner:int64,total:int32,maxActive:int32,maxReorder:int
     var code="";var logicalTotal:int32=0;if(!valid){code="InvalidLimits";}else{logicalTotal=total;}
     return new OperationLedger{Valid:valid,Owner:owner,Total:logicalTotal,MaxActive:maxActive,MaxReorder:maxReorder,ActiveBudget:activeBudget,OrderedBudget:orderedBudget,StopOnError:stopOnError,CancelOnError:cancelOnError,Next:0,Cursor:0,Active:0,Peak:0,ActiveCharge:0,ReservedResult:0,Succeeded:0,Failed:0,Steps:0,Usage:NewUsageAggregate(),WireAttempts:0,WireComplete:true,Stopped:!valid,StopCode:code,CancelRequested:false,Slots:slots,FreeWorkers:workers};
 }
+
+
+// ---------------------------------------------------------------- WBC coroutine task group
+// Only the coordinator owns the source, launcher, sink, ledger and Task handles.
+// The launcher must create exactly one checked resumable worker (or timer),
+// pass copied data and the supplied cancellation token/channel, and never run
+// blocking model/transport work itself or retain a channel after termination.
+pub class CoroutineTaskGroupConfig {
+    MaxActive:int32;
+    MaxReorder:int32;
+    MaxRequestBytes:int32;
+    MaxResultBytes:int32;
+    ActiveBudget:int64;
+    OrderedBudget:int64;
+    TimeoutMs:int32;
+    PollMs:int32;
+    StopOnError:bool;
+    CancelOnError:bool;
+}
+pub class CoroutineTaskInput {
+    Ok:bool;
+    Code:string;
+    Payload:string;
+}
+pub interface CoroutineTaskSource {
+    fn Read(index:int32)->CoroutineTaskInput;
+}
+pub interface CoroutineTaskLauncher {
+    fn Launch(token:CancellationToken,index:int32,request:string,reply:Channel<string>)->Task;
+}
+pub interface CoroutineTaskSink {
+    fn Publish(index:int32,ok:bool,code:string,payload:string)->bool;
+}
+pub class CoroutineTaskGroupResult {
+    Ok:bool; Code:string; Total:int32; Admitted:int32; Published:int32; Delivered:int32;
+    Succeeded:int32; Failed:int32; Skipped:int32; PeakActive:int32; BudgetSlots:int32;
+    Active:int32; ActiveCharge:int64; ReservedResultBytes:int64;
+    TimedOut:bool; ExternallyCancelled:bool; Finished:bool;
+}
+class CoroutineReply {
+    Valid:bool; Index:int32; Code:string; Payload:string;
+}
+class ActiveCoroutineOperation {
+    Lease:OperationLease; Pending:string; ReplyCode:string; Messages:int32;
+}
+
+// @api Default bounded task group: eight resident tasks, sixteen reorder slots, 64KiB requests/results, 2MiB credits, 60s cooperative deadline. | 默认有界任务组：8 个驻留任务、16 个重排槽、64KiB 请求/结果、2MiB 额度、60 秒协作期限。
+pub fn DefaultCoroutineTaskGroupConfig()->CoroutineTaskGroupConfig {
+    return new CoroutineTaskGroupConfig{MaxActive:8,MaxReorder:16,MaxRequestBytes:65536,MaxResultBytes:65536,ActiveBudget:2097152,OrderedBudget:2097152,TimeoutMs:60000,PollMs:50,StopOnError:false,CancelOnError:false};
+}
+
+// @api Build the canonical copied reply index LF code LF payload (empty code means success); invalid bounds return empty string. | 构造规范复制回包：索引 LF 代码 LF 负载（空代码成功）；无效边界返回空字符串。
+pub fn EncodeCoroutineTaskReply(index:int32,code:string,payload:string,maxPayloadBytes:int32)->string {
+    if(index<0||index>=1000000||maxPayloadBytes<1||maxPayloadBytes>1048576||payload.AsBytes().Len()>maxPayloadBytes){return "";}
+    if(code!=""&&!ValidName(code,64)){return "";}
+    return ToString(index)+"\n"+code+"\n"+payload;
+}
+fn InvalidCoroutineReply()->CoroutineReply {
+    return new CoroutineReply{Valid:false,Index:-1,Code:"",Payload:""};
+}
+fn DecodeCoroutineTaskReply(text:string,maxPayloadBytes:int32)->CoroutineReply {
+    if(text.AsBytes().Len()>maxPayloadBytes+72){return InvalidCoroutineReply();}
+    const first=text.IndexOf("\n");
+    if(first<1||first>6){return InvalidCoroutineReply();}
+    const prefix=text.Substr(0,first);const digits=prefix.AsBytes();
+    if(digits.Len()!=first||(digits.Len()>1&&digits[0]==48)){return InvalidCoroutineReply();}
+    var index:int32=0;
+    for i in 0..digits.Len(){
+        const digit=digits[i];if(digit<48||digit>57){return InvalidCoroutineReply();}
+        index=index*10+(digit as int32)-48;
+    }
+    if(index>=1000000){return InvalidCoroutineReply();}
+    const rest=text.Substr(first+1,text.Len()-first-1);
+    const second=rest.IndexOf("\n");if(second<0||second>64){return InvalidCoroutineReply();}
+    const code=rest.Substr(0,second);const payload=rest.Substr(second+1,rest.Len()-second-1);
+    if((code!=""&&!ValidName(code,64))||payload.AsBytes().Len()>maxPayloadBytes){return InvalidCoroutineReply();}
+    return new CoroutineReply{Valid:true,Index:index,Code:code,Payload:payload};
+}
+fn CoroutineGroupRow(code:string,payload:string)->OperationCompletion {
+    // Generic task-group results never invent model, wire or token accounting.
+    return new OperationCompletion{Ok:code=="",Code:code,Payload:payload,Steps:0,ModelAttempts:0,AttemptsComplete:false,WireAttempts:0,WireComplete:false,Prompt:0,Completion:0,Total:0,UsageComplete:false,UsageOverflow:false};
+}
+fn CoroutineGroupBad(total:int32,code:string)->CoroutineTaskGroupResult {
+    return new CoroutineTaskGroupResult{Ok:false,Code:code,Total:total,Admitted:0,Published:0,Delivered:0,Succeeded:0,Failed:0,Skipped:0,PeakActive:0,BudgetSlots:0,Active:0,ActiveCharge:0,ReservedResultBytes:0,TimedOut:false,ExternallyCancelled:false,Finished:false};
+}
+fn CoroutineGroupLimits(config:CoroutineTaskGroupConfig)->bool {
+    return config.MaxActive>=1&&config.MaxActive<=256&&config.MaxReorder>=config.MaxActive&&config.MaxReorder<=512&&
+        config.MaxRequestBytes>=1&&config.MaxRequestBytes<=1048576&&config.MaxResultBytes>=1&&config.MaxResultBytes<=1048576&&
+        config.ActiveBudget>=1&&config.ActiveBudget<=67108864&&config.OrderedBudget>=256&&config.OrderedBudget<=67108864&&
+        config.TimeoutMs>=1&&config.TimeoutMs<=60000&&config.PollMs>=1&&config.PollMs<=1000;
+}
+// @api Run a bounded WBC-only coroutine task coordinator with lazy input, exact terminal notifications, ordered sink and cooperative cancel/timeout. | 运行有界 WBC 专用协程任务协调器，按需读取输入、精确终态通知、有序输出与协作取消/超时。
+pub fn RunCoroutineTaskGroup(ownerId:int64,total:int32,source:CoroutineTaskSource,launcher:CoroutineTaskLauncher,sink:CoroutineTaskSink,callerToken:CancellationToken,config:CoroutineTaskGroupConfig)->CoroutineTaskGroupResult {
+    if(!CoroutineGroupLimits(config)||ownerId<=0||total<0||total>1000000){return CoroutineGroupBad(total,"InvalidLimits");}
+    const charge:int64=1096+(config.MaxRequestBytes as int64)+(config.MaxResultBytes as int64);
+    const credit:int64=256+(config.MaxResultBytes as int64);
+    if(charge>config.ActiveBudget||credit>config.OrderedBudget){return CoroutineGroupBad(total,"JobExceedsBudget");}
+    const ledger=NewOperationLedger(ownerId,total,config.MaxActive,config.MaxReorder,config.ActiveBudget,config.OrderedBudget,config.StopOnError,config.CancelOnError);
+    Assert(ledger.IsValid());
+    const owner=Task.Completions(config.MaxActive);
+    const done:Channel<string> = Channel.Create(config.MaxActive);
+    const handles:List<Task> = List.New();const slots:List<ActiveCoroutineOperation> = List.New();
+    const token=Cancel.WithTimeout(config.TimeoutMs);
+    var coordinatorCode="";var firstFailure="";var delivered:int32=0;var sinkOpen=true;
+    var timedOut=false;var externallyCancelled=false;var internalCancelled=false;
+    while(true){
+        if(callerToken.IsCancelled()){
+            externallyCancelled=true;
+            if(coordinatorCode==""&&!ledger.Snapshot().Stopped){coordinatorCode="Cancelled";}
+            ledger.RequestCancel();
+        }
+        if(token.IsCancelled()&&!internalCancelled){
+            timedOut=true;
+            if(coordinatorCode==""&&!ledger.Snapshot().Stopped){coordinatorCode="GroupTimeout";}
+            ledger.RequestCancel();
+        }
+        if(ledger.Snapshot().CancelRequested&&!internalCancelled){internalCancelled=true;token.Cancel();}
+        const cancelTargets=ledger.TakeCancelTargets();
+        for target in cancelTargets{
+            var found=false;
+            for i in 0..slots.Len(){
+                const current=slots.Get(i).Lease;
+                if(current.WorkerSlot()==target.WorkerSlot()&&current.GenerationId()==target.GenerationId()&&current.JobIndex()==target.JobIndex()){
+                    handles.Get(i).Cancel();found=true;break;
+                }
+            }
+            Assert(found);
+        }
+        // Ordered retirement and caller delivery are intentionally separate.
+        // Sink refusal is terminal for delivery; still drain every admitted job.
+        for publication in 0..config.MaxReorder{
+            const row=ledger.TakeOrdered();if(!row.Available){break;}
+            if(!row.Ok&&firstFailure==""){firstFailure=row.Code;}
+            if(sinkOpen){
+                if(sink.Publish(row.Index,row.Ok,row.Code,row.Payload)){delivered+=1;}
+                else{sinkOpen=false;if(coordinatorCode==""){coordinatorCode="SinkRejected";}ledger.RequestCancel();}
+            }
+        }
+        if(ledger.Snapshot().Finished){break;}
+        var progressed=false;
+        for i in 0..config.MaxActive{
+            if(callerToken.IsCancelled()||token.IsCancelled()){break;}
+            const lease=ledger.TryAdmit(charge,credit);if(!lease.Accepted()){break;}
+            progressed=true;const index=lease.JobIndex();
+            const request=source.Read(index);
+            if(!request.Ok){
+                var sourceCode="SourceRefused";if(ValidName(request.Code,64)){sourceCode=request.Code;}
+                Assert(ledger.Complete(lease,CoroutineGroupRow(sourceCode,"")));continue;
+            }
+            if(request.Code!=""){Assert(ledger.Complete(lease,CoroutineGroupRow("InvalidSourceRequest","")));continue;}
+            if(request.Payload.AsBytes().Len()>config.MaxRequestBytes){Assert(ledger.Complete(lease,CoroutineGroupRow("RequestTooLarge","")));continue;}
+            if(callerToken.IsCancelled()||token.IsCancelled()){
+                Assert(ledger.Complete(lease,CoroutineGroupRow("CancelledBeforeLaunch","")));break;
+            }
+            // Only checked resumable tasks/timers can enter the core owner.
+            // The launcher contract is trusted; even a refused handle is cancelled/joined.
+            const handle=launcher.Launch(token,index,request.Payload,done);
+            if(!owner.Track(index as int64,handle)){
+                handle.Cancel();handle.Join();
+                Assert(ledger.Complete(lease,CoroutineGroupRow("TrackRejected","")));
+                if(coordinatorCode==""){coordinatorCode="TrackRejected";}ledger.RequestCancel();break;
+            }
+            handles.Push(handle);slots.Push(new ActiveCoroutineOperation{Lease:lease,Pending:"",ReplyCode:"",Messages:0});
+        }
+        if(ledger.Snapshot().CancelRequested&&!internalCancelled){internalCancelled=true;token.Cancel();}
+        const laterCancelTargets=ledger.TakeCancelTargets();
+        for target in laterCancelTargets{
+            var found=false;
+            for i in 0..slots.Len(){
+                const current=slots.Get(i).Lease;
+                if(current.WorkerSlot()==target.WorkerSlot()&&current.GenerationId()==target.GenerationId()&&current.JobIndex()==target.JobIndex()){
+                    handles.Get(i).Cancel();found=true;break;
+                }
+            }
+            Assert(found);
+        }
+        if(handles.Len()==0){
+            // Local source refusal can complete without a task. It is retired next iteration.
+            // No spinning on a permanently unadmittable job.
+            const state=ledger.Snapshot();
+            if(!progressed&&!state.Stopped&&!state.Finished&&!callerToken.IsCancelled()&&!token.IsCancelled()){
+                if(coordinatorCode==""){coordinatorCode="AdmissionStalled";}ledger.RequestCancel();
+            }
+            continue;
+        }
+        const id=owner.WaitNext(config.PollMs);
+        if(id==Task.NoCompletion()){continue;}
+        // Worker payload is supplementary only. Core terminal event determines
+        // whether a missing payload is safe to inspect without blocking.
+        for receipt in 0..config.MaxActive{
+            if(done.Len()==0){break;}
+            const reply=DecodeCoroutineTaskReply(done.Receive(),config.MaxResultBytes);
+            var found=false;
+            if(reply.Valid){
+                for i in 0..slots.Len(){
+                    const slot=slots.Get(i);
+                    if(slot.Lease.JobIndex()==reply.Index){
+                        if(slot.Messages<2){slot.Messages+=1;}
+                        if(slot.Messages==1){slot.Pending=reply.Payload;slot.ReplyCode=reply.Code;}
+                        found=true;break;
+                    }
+                }
+            }
+            if(!found){if(coordinatorCode==""){coordinatorCode="InvalidTaskReply";}ledger.RequestCancel();}
+        }
+        var position:int32=-1;
+        for i in 0..slots.Len(){if((slots.Get(i).Lease.JobIndex() as int64)==id){position=i;break;}}
+        Assert(position>=0);
+        const slot=slots.Get(position);const handle=handles.Get(position);
+        const terminal=owner.Status(id);
+        const status=match(terminal){TaskOutcome.Ready()=>1,TaskOutcome.Cancelled()=>2,TaskOutcome.Failed()=>3};
+        AssertEq(handle.Join(),status==1);
+        var row=CoroutineGroupRow("WorkerFailed","");
+        if(status==1){
+            if(slot.Messages==1){row=CoroutineGroupRow(slot.ReplyCode,slot.Pending);}
+            else if(slot.Messages==0){row=CoroutineGroupRow("MissingTaskResult","");}
+            else{row=CoroutineGroupRow("DuplicateTaskResult","");}
+        }else if(status==2){row=CoroutineGroupRow("WorkerCancelled","");}
+        Assert(owner.Ack(id));Assert(ledger.Complete(slot.Lease,row));
+        handles.RemoveAt(position);slots.RemoveAt(position);
+    }
+    token.Cancel();
+    AssertEq(handles.Len(),0);AssertEq(slots.Len(),0);AssertEq(owner.WaitNext(0),Task.NoCompletion());Assert(owner.Close());
+    // With all exact workers terminal, a leftover reply is a protocol violation.
+    if(done.Len()!=0&&coordinatorCode==""){coordinatorCode="UnexpectedLateReply";}
+    done.Close();
+    const summary=ledger.Snapshot();
+    var code=coordinatorCode;if(code==""){code=summary.StopCode;}if(code==""){code=firstFailure;}
+    return new CoroutineTaskGroupResult{Ok:code==""&&summary.Finished&&summary.Failed==0&&delivered==total,
+        Code:code,Total:total,Admitted:summary.Next,Published:summary.Published,Delivered:delivered,
+        Succeeded:summary.Succeeded,Failed:summary.Failed,Skipped:summary.Skipped,PeakActive:summary.PeakActive,
+        BudgetSlots:summary.BudgetSlots,Active:summary.Active,ActiveCharge:summary.ActiveCharge,
+        ReservedResultBytes:summary.ReservedResultBytes,TimedOut:timedOut,ExternallyCancelled:externallyCancelled,Finished:summary.Finished};
+}
