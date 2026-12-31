@@ -1,0 +1,94 @@
+import "../src/Lib.wang" as Adk;
+
+fn Known(value:string)->Adk.OperationCompletion {
+    return new Adk.OperationCompletion{Ok:true,Code:"",Payload:value,Steps:1,ModelAttempts:1,AttemptsComplete:true,WireAttempts:1,WireComplete:true,Prompt:3,Completion:2,Total:5,UsageComplete:true,UsageOverflow:false};
+}
+fn Fail(code:string)->Adk.OperationCompletion {
+    return new Adk.OperationCompletion{Ok:false,Code:code,Payload:"",Steps:1,ModelAttempts:1,AttemptsComplete:true,WireAttempts:1,WireComplete:true,Prompt:0,Completion:0,Total:0,UsageComplete:false,UsageOverflow:false};
+}
+
+@Test
+fn OrderedRefillRetiresExactLeasesAndCredits() {
+    const ledger=Adk.NewOperationLedger(101,5,2,3,20,1536,false,false);
+    Assert(ledger.IsValid());
+    const a=ledger.TryAdmit(10,512);const b=ledger.TryAdmit(10,512);
+    Assert(a.Accepted());Assert(b.Accepted());AssertEq(a.JobIndex(),0);AssertEq(b.JobIndex(),1);
+    AssertEq(ledger.TryAdmit(1,256).Status(),"ConcurrencyLimit");
+    const foreign=Adk.NewOperationLedger(102,1,1,1,10,512,false,false);
+    const other=foreign.TryAdmit(10,512);Assert(other.Accepted());
+    Assert(!ledger.Complete(other,Known("foreign")));Assert(!foreign.Complete(a,Known("foreign")));
+    Assert(foreign.Complete(other,Known("other")));Assert(foreign.TakeOrdered().Available);
+    Assert(ledger.Complete(b,Known("one")));Assert(!ledger.Complete(b,Known("duplicate")));
+    Assert(!ledger.TakeOrdered().Available);
+    const c=ledger.TryAdmit(10,512);Assert(c.Accepted());AssertEq(c.JobIndex(),2);
+    AssertEq(c.WorkerSlot(),b.WorkerSlot());Assert(c.GenerationId()!=b.GenerationId());
+    Assert(!ledger.Complete(b,Known("stale")));
+    Assert(ledger.Complete(c,Known("two")));Assert(!ledger.TakeOrdered().Available);
+    AssertEq(ledger.TryAdmit(1,256).Status(),"OrderBackpressure");
+    const before=ledger.Snapshot();AssertEq(before.Active,1);AssertEq(before.PeakActive,2);
+    AssertEq(before.BudgetSlots,3);AssertEq(before.ActiveCharge,10);
+    Assert(ledger.Complete(a,Known("zero")));
+    const zero=ledger.TakeOrdered();const one=ledger.TakeOrdered();const two=ledger.TakeOrdered();
+    AssertEq(zero.Index,0);AssertEq(zero.Payload,"zero");AssertEq(one.Index,1);AssertEq(one.Payload,"one");
+    AssertEq(two.Index,2);AssertEq(two.Payload,"two");
+    Assert(!ledger.TakeOrdered().Available);AssertEq(ledger.Snapshot().ReservedResultBytes,0);
+    const d=ledger.TryAdmit(10,512);const e=ledger.TryAdmit(10,512);
+    Assert(d.Accepted());Assert(e.Accepted());Assert(ledger.Complete(e,Known("four")));Assert(ledger.Complete(d,Known("three")));
+    AssertEq(ledger.TakeOrdered().Index,3);AssertEq(ledger.TakeOrdered().Index,4);
+    const done=ledger.Snapshot();Assert(done.Finished);AssertEq(done.Published,5);AssertEq(done.Succeeded,5);
+    AssertEq(done.Active,0);AssertEq(done.ActiveCharge,0);AssertEq(done.ReservedResultBytes,0);
+    AssertEq(done.ModelAttempts,5);AssertEq(done.WireAttempts,5);AssertEq(done.TotalTokens,25);
+    Assert(done.AttemptsComplete);Assert(done.WireComplete);Assert(done.UsageComplete);
+}
+
+@Test
+fn CancellationDrainsAdmittedOperationsExactlyOnce() {
+    const ledger=Adk.NewOperationLedger(103,4,2,3,20,1536,true,true);
+    const a=ledger.TryAdmit(10,512);const b=ledger.TryAdmit(10,512);
+    Assert(ledger.Complete(a,Fail("ProviderUnknown")));
+    AssertEq(ledger.TryAdmit(1,256).Status(),"Stopped");
+    const targets=ledger.TakeCancelTargets();AssertEq(targets.Len(),1);
+    AssertEq(targets.Get(0).JobIndex(),1);AssertEq(targets.Get(0).GenerationId(),b.GenerationId());
+    AssertEq(ledger.TakeCancelTargets().Len(),0);
+    Assert(!ledger.Snapshot().Finished);
+    Assert(ledger.Complete(b,Fail("Cancelled")));Assert(!ledger.Complete(b,Fail("Cancelled")));
+    AssertEq(ledger.TakeOrdered().Code,"ProviderUnknown");AssertEq(ledger.TakeOrdered().Code,"Cancelled");
+    const done=ledger.Snapshot();Assert(done.Finished);Assert(done.CancelRequested);AssertEq(done.Skipped,2);
+    AssertEq(done.Failed,2);AssertEq(done.ModelAttempts,2);AssertEq(done.WireAttempts,2);
+    Assert(!done.UsageComplete);AssertEq(done.ReservedResultBytes,0);AssertEq(done.ActiveCharge,0);
+}
+
+@Test
+fn LogicalMillionUsesFourSlotsAndRetainsKnownBudgetedAccounting() {
+    const bad=Adk.NewOperationLedger(104,1,257,257,64,1024,false,false);
+    Assert(!bad.IsValid());AssertEq(bad.TryAdmit(1,256).Status(),"InvalidLimits");
+    const over=Adk.NewOperationLedger(105,1,1,1,67108865,256,false,false);Assert(!over.IsValid());
+    const ledger=Adk.NewOperationLedger(106,1000000,2,4,64,1024,false,false);
+    AssertEq(ledger.Snapshot().BudgetSlots,4);
+    AssertEq(ledger.TryAdmit(0,256).Status(),"InvalidCredit");
+    AssertEq(ledger.TryAdmit(65,256).Status(),"JobExceedsActiveBudget");
+    AssertEq(ledger.TryAdmit(1,1025).Status(),"JobExceedsOrderedBudget");
+    const a=ledger.TryAdmit(40,256);Assert(a.Accepted());
+    AssertEq(ledger.TryAdmit(25,256).Status(),"ActiveByteBackpressure");
+    const b=ledger.TryAdmit(24,512);Assert(b.Accepted());
+    Assert(ledger.Complete(a,Known("over credit")));
+    AssertEq(ledger.TryAdmit(1,256).Status(),"Stopped");
+    const row=ledger.TakeOrdered();Assert(row.Available);Assert(!row.Ok);AssertEq(row.Code,"OutcomeBudgetExceeded");
+    AssertEq(row.Payload,"");AssertEq(row.ModelAttempts,1);AssertEq(row.Total,5);
+    Assert(ledger.Complete(b,Known("b")));AssertEq(ledger.TakeOrdered().Payload,"b");
+    const done=ledger.Snapshot();Assert(done.Finished);AssertEq(done.Skipped,999998);AssertEq(done.Published,2);
+    AssertEq(done.BudgetSlots,4);AssertEq(done.ModelAttempts,2);AssertEq(done.TotalTokens,10);
+    AssertEq(done.ReservedResultBytes,0);AssertEq(done.ActiveCharge,0);
+}
+
+@Test
+fn MalformedTerminalCannotFabricateKnownUsage() {
+    const ledger=Adk.NewOperationLedger(107,1,1,1,10,512,false,false);
+    const lease=ledger.TryAdmit(10,512);
+    const malformed=new Adk.OperationCompletion{Ok:true,Code:"",Payload:"secret",Steps:1,ModelAttempts:0,AttemptsComplete:true,WireAttempts:0,WireComplete:true,Prompt:1,Completion:0,Total:1,UsageComplete:true,UsageOverflow:false};
+    Assert(ledger.Complete(lease,malformed));
+    const row=ledger.TakeOrdered();Assert(row.Available);AssertEq(row.Code,"InvalidTerminal");AssertEq(row.Payload,"");
+    Assert(!row.AttemptsComplete);Assert(!row.UsageComplete);Assert(!row.WireComplete);AssertEq(row.Total,0);
+    const done=ledger.Snapshot();Assert(done.Finished);AssertEq(done.Failed,1);AssertEq(done.ModelAttempts,0);
+    Assert(!done.AttemptsComplete);Assert(!done.UsageComplete);Assert(!done.WireComplete);
+}

@@ -9,6 +9,7 @@
 - In `wang test`, `Time.NowMs()` does not advance across `Time.SleepMs`; test backoff via `RetryDelayMs` instead of wall-clock duration.
 - Version bumps are patch-only (`0.1.0` → `0.1.1`); do not jump minor versions in a single change.
 - Do not share ordinary Model/Toolset/Policy interface/class captures across Task boundaries. `RunSerialBatch` is explicitly serial; `RunParallelBlocking` uses a coordinator-local trusted launcher and worker-owned adapters with bounded copied jobs/results. Never advertise this blocking-worker mode as coroutine scheduling. `RunParallel` is reserved for an actual coroutine-first API.
+- `OperationLedger` is coordinator-local admission/accounting only. Owner IDs must be positive and non-reused; each admitted lease must receive an actual exactly-once terminal record, including failure/cancellation. Do not share mutable ledger/leases with workers, claim logical credits as physical RSS, or imply it implements `RunParallel`. The separate `integration/operation-ledger/ActualWbc.test.wang` fixture must run only in complete WBC (core completion-owner source/native parity is not claimed).
 - Library code performs no network I/O, logs no prompts/tool results/credentials and stores no API keys. Keep the core transport-agnostic.
 
 <!-- wang-cwang-policy:v2 -->

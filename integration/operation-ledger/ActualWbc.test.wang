@@ -1,0 +1,42 @@
+import "../../src/Lib.wang" as Adk;
+
+// WBC-only: core completion owner is not a source/native API. A pending
+// timed gate makes ordering deterministic without waiting for its deadline.
+async fn AwaitGate(gate:Task) {
+    const terminal=await gate; // The coordinator validates actual terminal state.
+}
+fn ReadyRow(text:string)->Adk.OperationCompletion {
+    return new Adk.OperationCompletion{Ok:true,Code:"",Payload:text,Steps:1,ModelAttempts:1,AttemptsComplete:true,WireAttempts:0,WireComplete:true,Prompt:0,Completion:0,Total:0,UsageComplete:false,UsageOverflow:false};
+}
+fn CancelRow()->Adk.OperationCompletion {
+    return new Adk.OperationCompletion{Ok:false,Code:"Cancelled",Payload:"",Steps:0,ModelAttempts:0,AttemptsComplete:false,WireAttempts:0,WireComplete:false,Prompt:0,Completion:0,Total:0,UsageComplete:false,UsageOverflow:false};
+}
+@Test
+fn ActualWbcRefillBeforePendingFirstAndDrainCancellation() {
+    const ledger=Adk.NewOperationLedger(201,3,2,3,20,1536,false,false);
+    const owner=Task.Completions(2);
+    const firstLease=ledger.TryAdmit(10,512);
+    const longGate=Task.AfterMs(60000);const first=AwaitGate(longGate);
+    Assert(owner.Track(0,first));Assert(!first.IsDone());
+    const secondLease=ledger.TryAdmit(10,512);
+    const shortGate=Task.AfterMs(0);const second=AwaitGate(shortGate);
+    Assert(owner.Track(1,second));
+    AssertEq(owner.WaitNext(1000),1);Assert(second.Join());
+    Assert(match(owner.Status(1)){TaskOutcome.Ready()=>true,TaskOutcome.Cancelled()=>false,TaskOutcome.Failed()=>false});
+    Assert(owner.Ack(1));Assert(ledger.Complete(secondLease,ReadyRow("second")));
+    Assert(!ledger.TakeOrdered().Available);Assert(!first.IsDone());
+    const thirdLease=ledger.TryAdmit(10,512);Assert(thirdLease.Accepted());AssertEq(thirdLease.JobIndex(),2);
+    const refillGate=Task.AfterMs(0);const third=AwaitGate(refillGate);
+    Assert(owner.Track(2,third));AssertEq(owner.WaitNext(1000),2);Assert(third.Join());
+    Assert(owner.Ack(2));Assert(ledger.Complete(thirdLease,ReadyRow("third")));Assert(!first.IsDone());
+    Assert(!ledger.TakeOrdered().Available);
+    ledger.RequestCancel();const cancel=ledger.TakeCancelTargets();AssertEq(cancel.Len(),1);AssertEq(cancel.Get(0).JobIndex(),0);
+    Assert(first.Cancel());Assert(!first.Join());AssertEq(owner.WaitNext(1000),0);
+    Assert(match(owner.Status(0)){TaskOutcome.Ready()=>false,TaskOutcome.Cancelled()=>true,TaskOutcome.Failed()=>false});
+    Assert(owner.Ack(0));Assert(ledger.Complete(firstLease,CancelRow()));
+    Assert(longGate.Cancel());Assert(!longGate.Join());Assert(shortGate.Join());Assert(refillGate.Join());
+    AssertEq(ledger.TakeOrdered().Index,0);AssertEq(ledger.TakeOrdered().Payload,"second");AssertEq(ledger.TakeOrdered().Payload,"third");
+    const done=ledger.Snapshot();Assert(done.Finished);AssertEq(done.Active,0);AssertEq(done.ReservedResultBytes,0);
+    AssertEq(done.PeakActive,2);AssertEq(done.Published,3);AssertEq(done.Succeeded,2);AssertEq(done.Failed,1);
+    AssertEq(owner.WaitNext(0),Task.NoCompletion());Assert(owner.Close());
+}

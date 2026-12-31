@@ -5,7 +5,7 @@
 基于 [wang-ai](https://github.com/neko233-com/wang-ai) 的 Wang 语言有界、面向生产的
 Agent Development Kit（ADK）：把 Chat Completions 协议串成可运行的工具调用循环，
 提供 Agent、工具声明、JSON Schema 参数校验、策略守卫、带指数退避的重试、令牌/工具/
-上下文预算、SSE 流式组装、OpenAI 兼容 HTTP 适配器与串行多智能体编排。
+上下文预算、SSE 流式组装、OpenAI 兼容 HTTP 适配器、串行多智能体编排与有界操作协调。
 
 核心库不做网络 I/O、不保存密钥、不写日志：由调用方注入 `Model`、`Toolset`、
 `TextSink` 与（可选）`Policy`。唯一带网络能力的部分是 `OpenAiClient` 适配器，且它只
@@ -96,6 +96,7 @@ if (assembled.Ok) { return assembled.Response; }
 | `DefaultParallelConfig()` | 批次默认128（1–1,000,000）、阻塞 worker 默认8（1–64）、每波60秒，有界结果与聚合预算。 |
 | `RunSerialBatch(tasks, model, tools, config, parallel)` / `RunSerialBatchGuarded(..., policy)` | 明确顺序执行，共用有状态适配器、每任务独立会话。 |
 | `RunParallelBlocking(tasks, launcher, config, parallel)` | 实际并行的有界阻塞 worker 批次，每 worker 拥有独立适配器，按输入顺序收集结果。 |
+| `NewOperationLedger(...)` | 协调线程本地有界接纳、精确终态租约和按输入顺序发布；任务、传输由调用方负责。 |
 | `ExecuteBlockingParallelJob(request, model, tools, policy)` | 在 worker 内执行复制请求，返回有界带索引 JSON。 |
 | `NewStreamAssembler(...)` / `DefaultStreamAssembler()` | 有界 SSE 流组装器状态（单事件/总量/事件数/调用数上限）。 |
 | `FeedAssembler(state, chunk, sink)` / `FinishAssembler(state)` | 输入原始 SSE 字节（把已校验文本增量转发给 `sink`），随后收尾为 `StreamResult { Ok, Code, Response }`。 |
@@ -260,6 +261,8 @@ v3 锁保留原 AI commit；明确获取：
 供应商、TLS、网络或付费调用。此前 Windows amd64 + Wang 1.0.10 历史记录：VM、native 各53个通过。本次阻塞并行独立验证 Mac arm64 VM/WBC/native 各5个通过，未声明新 Windows 实跑。
 
 MIT 协议。
+[有界操作协调账本](docs/OperationLedger.md)：ADK 0.1.4 基于 Wang 1.1.0，固定驻留额度、有序发布、精确终态租约及取消排空。实际受影响的纯账本 VM/WBC/native 各 4/4；单独的 WBC 真实任务终态补位/取消 1/1。不宣称完整 RunParallel 或供应商吞吐。
+
 [限定 WBC 协程传输实测](integration/coroutine-probes/README.md) 独立验证就绪驱动补位、挂起重试/取消/不重放、持有拆分二进制帧；暂未开放 ADK 协程优先接口。
 
 [Installed coroutine one-turn composition / 已安装单轮协程组合](integration/coroutine-probes/installed-consumer/README.md): actual strict WBC 8/32 concurrent in-flight, continuous refill and canonical HTTP/AI/session parsing; not full coroutine-first ADK API, TLS or production.

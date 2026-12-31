@@ -7,7 +7,7 @@ A bounded, production-oriented Agent Development Kit (ADK) in Wang, layered on
 Completions protocol into a runnable tool-calling loop with agents, tool
 declarations, JSON-Schema-guarded arguments, policy hooks, retries with capped
 backoff, token/tool/context budgets, SSE stream assembly, an OpenAI-compatible
-HTTP adapter and sequential multi-agent workflows.
+HTTP adapter, sequential multi-agent workflows and bounded operation coordination.
 
 The core library performs no network I/O, stores no API keys and logs nothing:
 callers inject `Model`, `Toolset`, `TextSink` and (optionally) `Policy`. The
@@ -101,6 +101,7 @@ if (assembled.Ok) { return assembled.Response; }
 | `DefaultParallelConfig()` | Batch limit 128 (1–1,000,000); blocking `MaxWorkers` 8 (1–64), wave timeout 60s, outcome 1MiB, retained 16MiB; keep events. |
 | `RunSerialBatch(tasks, model, tools, config, parallel)` / `RunSerialBatchGuarded(..., policy)` | Explicitly serial batch using the same stateful adapters, fresh session per task. |
 | `RunParallelBlocking(tasks, launcher, config, parallel)` | Actual bounded blocking-worker waves using independent worker-owned adapters, copied indexed results in input order. |
+| `NewOperationLedger(...)` | Coordinator-local bounded admission, exact terminal leases and ordered publication; the caller owns tasks and transport. |
 | `ExecuteBlockingParallelJob(request, model, tools, policy)` | Execute one validated copied job inside a worker and return its capped indexed result JSON. |
 | `NewStreamAssembler(...)` / `DefaultStreamAssembler()` | Bounded SSE stream assembler state (event/total/event-count/call limits). |
 | `FeedAssembler(state, chunk, sink)` / `FinishAssembler(state)` | Feed raw SSE bytes (forwards validated content deltas to `sink`), then finalize into `StreamResult { Ok, Code, Response }`. |
@@ -303,6 +304,8 @@ and a fake HTTP transport). No real provider, TLS, network I/O or paid call is
 performed. Historical Windows amd64 Wang 1.0.10 receipt before this batch: 53 VM and 53 native tests passed. New blocking-worker scope is verified separately on [the exact current compiler and Mac arm64](docs/ParallelBlocking.md); no current Windows execution claim.
 
 MIT license.
+[Bounded operation coordinator](docs/OperationLedger.md): ADK 0.1.4 on Wang 1.1.0, fixed resident credits and ordered publication, exact terminal leases and cancel/drain. Actual affected pure ledger VM/WBC/native 4/4 each; separate actual WBC completion-owner refill/cancel 1/1. No full RunParallel or provider-throughput claim.
+
 [Scoped WBC coroutine transport probes](integration/coroutine-probes/README.md) independently verify real ready-driven refill, parked retry/cancel/no replay and held split binary frames; they do not expose an ADK coroutine-first API yet.
 
 [Installed coroutine one-turn composition / 已安装单轮协程组合](integration/coroutine-probes/installed-consumer/README.md): actual strict WBC 8/32 concurrent in-flight, continuous refill and canonical HTTP/AI/session parsing; not full coroutine-first ADK API, TLS or production.
